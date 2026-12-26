@@ -1,0 +1,25 @@
+name = "gps-tracker"
+main = "src/index.js"
+compatibility_date = "2025-06-01"
+
+# Статика (Mini App) раздаётся из папки public.
+# Запросы /api/* и /telegram/webhook уходят в код воркера, т.к. таких файлов нет.
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "gps-tracker"
+# Замените на id, который выдаст: wrangler d1 create gps-tracker
+database_id = "cea7b03e-fa5f-4360-b643-b30c2c66d7b8"
+migrations_dir = "migrations"
+
+[vars]
+# Публичный HTTPS-адрес Mini App (он же адрес воркера). Кнопка в боте ведёт сюда.
+WEBAPP_URL = "https://gps-tracker.valeriqusai.workers.dev"
+
+# Секреты задаются отдельно (НЕ храните их в этом файле):
+#   wrangler secret put BOT_TOKEN
+#   wrangler secret put ADMIN_IDS
+#   wrangler secret put TELEGRAM_WEBHOOK_SECRET

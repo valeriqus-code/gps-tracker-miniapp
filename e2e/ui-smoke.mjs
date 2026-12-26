@@ -1,0 +1,717 @@
+// E2E-проверка интерфейса Mini App в headless Chromium (Playwright).
+// Запускается против локального `wrangler dev` с тестовым .dev.vars:
+//   BOT_TOKEN=123456:TEST_BOT_TOKEN_FOR_LOCAL_DEV, ADMIN_IDS=42
+//   node e2e/ui-smoke.mjs
+// Сценарии: карта/трекинг/шаги/маршрут, пауза, выход за территорию и возврат,
+// история и карта маршрута, статистика и диаграмма, профиль, офлайн-очередь,
+// админ-панель (ручные записи, редактор территории).
+
+import { chromium } from 'playwright';
+import { createHmac } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
+
+const BASE_URL = (process.env.BASE_URL || 'http://127.0.0.1:8787').replace(/\/+$/, '');
+const BOT_TOKEN = process.env.BOT_TOKEN || '123456:TEST_BOT_TOKEN_FOR_LOCAL_DEV';
+const ADMIN_ID = Number(process.env.ADMIN_ID || 42);
+const USER_ID = Number(process.env.USER_ID || 777);
+const SHOTS_DIR = fileURLToPath(new URL('./screenshots/', import.meta.url));
+mkdirSync(SHOTS_DIR, { recursive: true });
+
+const TINY_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+  'base64',
+);
+const TILE_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8xAAAAMklEQVR42u3OMQEAAAgDoJnc6BpjDyQgt5cAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA4NcA8QABAAH8V30AAAAASUVORK5CYII=',
+  'base64',
+);
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function signInitData(user) {
+  const params = new URLSearchParams({
+    auth_date: String(Math.floor(Date.now() / 1000)),
+    query_id: 'e2e_query',
+    user: JSON.stringify(user),
+  });
+  const dcs = [...params.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([k, v]) => `${k}=${v}`)
+    .join('\n');
+  const secret = createHmac('sha256', 'WebAppData').update(BOT_TOKEN).digest();
+  params.set('hash', createHmac('sha256', secret).update(dcs).digest('hex'));
+  return params.toString();
+}
+
+function stubTelegramScript(initData) {
+  return `(() => {
+    const listeners = {};
+    const calls = [];
+    window.__tgCalls = calls;
+    const webApp = {
+      initData: ${JSON.stringify(initData)},
+      initDataUnsafe: {},
+      version: '8.0',
+      platform: 'ios',
+      colorScheme: 'dark',
+      themeParams: {},
+      ready() {},
+      expand() {},
+      close() {},
+      isVersionAtLeast(v) { return Number(String(v).split('.')[0]) <= 8; },
+      disableVerticalSwipes() { calls.push('disableVerticalSwipes'); },
+      enableClosingConfirmation() { calls.push('enableClosingConfirmation'); },
+      disableClosingConfirmation() { calls.push('disableClosingConfirmation'); },
+      requestFullscreen() { calls.push('requestFullscreen'); },
+      exitFullscreen() {},
+      setHeaderColor() {},
+      setBackgroundColor() {},
+      onEvent(name, cb) { (listeners[name] = listeners[name] || []).push(cb); },
+      offEvent(name, cb) { listeners[name] = (listeners[name] || []).filter((f) => f !== cb); },
+      HapticFeedback: { notificationOccurred() {}, impactOccurred() {} },
+    };
+    window.Telegram = { WebApp: webApp };
+  })();`;
+}
+
+const results = { passed: 0, failed: [] };
+async function step(name, fn) {
+  try {
+    await fn();
+    results.passed += 1;
+    console.log(`  ✓ ${name}`);
+  } catch (err) {
+    results.failed.push({ name, err });
+    console.log(`  ✗ ${name}\n      ${String(err?.message || err).split('\n').slice(0, 4).join('\n      ')}`);
+  }
+}
+function assert(cond, msg) {
+  if (!cond) throw new Error(msg || 'Условие не выполнено');
+}
+const digitStr = (s) => (s || '').replace(/\D/g, '');
+const num = (s) => Number(digitStr(s) || 0);
+
+async function openApp(browser, { name, initData, geolocation }) {
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 2,
+    locale: 'ru-RU',
+    timezoneId: 'Europe/Moscow',
+    geolocation,
+    permissions: ['geolocation'],
+    hasTouch: true,
+    isMobile: true,
+  });
+  await context.route('https://telegram.org/js/telegram-web-app.js', (route) =>
+    route.fulfill({ contentType: 'application/javascript', body: stubTelegramScript(initData) }),
+  );
+  await context.route('**/server.arcgisonline.com/**', (route) =>
+    route.fulfill({ contentType: 'image/png', body: TILE_PNG }),
+  );
+  await context.route('**/tile.openstreetmap.org/**', (route) =>
+    route.fulfill({ contentType: 'image/png', body: TILE_PNG }),
+  );
+
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+  page.on('console', (msg) => {
+    if (msg.type() !== 'error') return;
+    const text = msg.text();
+    if (/net::ERR_|ERR_INTERNET_DISCONNECTED/i.test(text)) return; // ожидаемо в офлайн-тесте
+    errors.push(`console.error: ${text}`);
+  });
+  await page.goto(BASE_URL + '/', { waitUntil: 'domcontentloaded' });
+  await page.locator('#shell:not([hidden])').waitFor({ timeout: 10000 });
+  await page.locator('#leaflet-map.leaflet-container').waitFor({ timeout: 8000 });
+  await sleep(600);
+  console.log(`\nОткрыто приложение: ${name}`);
+  return { context, page, errors };
+}
+
+async function confirmStart(page) {
+  await page.locator('#btn-start').click();
+  const sheet = page.locator('.modal-overlay .sheet');
+  await sheet.waitFor({ timeout: 3000 });
+  assert((await sheet.locator('.sheet__title').textContent()) === 'Важно перед стартом', 'нет уведомления перед стартом');
+  await sheet.locator('.btn', { hasText: 'Понятно, старт' }).click();
+}
+
+async function waitStatus(page, expected, timeout = 8000) {
+  await page.waitForFunction(
+    (exp) => document.querySelector('#status-text')?.textContent?.trim() === exp,
+    expected,
+    { timeout },
+  );
+}
+
+async function startWalkSensor(page, freqHz = 2.0, amp = 2.6) {
+  await page.evaluate(({ freqHz, amp }) => {
+    if (window.__walkTimer) clearInterval(window.__walkTimer);
+    const t0 = performance.now();
+    window.__walkTimer = setInterval(() => {
+      const t = performance.now() - t0;
+      const z = 9.80665 + amp * Math.sin((t / 1000) * 2 * Math.PI * freqHz);
+      const ev = new Event('devicemotion');
+      ev.accelerationIncludingGravity = { x: 0.25 * Math.sin(t / 700), y: 0.9, z };
+      window.dispatchEvent(ev);
+    }, 20);
+  }, { freqHz, amp });
+}
+
+async function walkGeo(context, positions, intervalMs = 300) {
+  for (const pos of positions) {
+    await context.setGeolocation({ latitude: pos.lat, longitude: pos.lng, accuracy: 6 });
+    await sleep(intervalMs);
+  }
+}
+
+/** Точка на восточной границе стадиона на широте центра. */
+function eastEdgeLng() {
+  const a = { lat: 53.679615, lng: 23.836005 };
+  const b = { lat: 53.678234, lng: 23.835623 };
+  const lat = 53.67883;
+  const t = (a.lat - lat) / (a.lat - b.lat);
+  return a.lng + (b.lng - a.lng) * t;
+}
+
+function todayKeyMoscow() {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Moscow' }).format(new Date());
+}
+
+async function api(path, initData) {
+  const res = await fetch(BASE_URL + path, { headers: { 'X-Telegram-Init-Data': initData } });
+  return { status: res.status, data: await res.json().catch(() => null) };
+}
+
+async function main() {
+  const userInit = signInitData({ id: USER_ID, first_name: 'Тест', username: 'tester' });
+  const adminInit = signInitData({ id: ADMIN_ID, first_name: 'Админ', username: 'admin' });
+  const browser = await chromium.launch({ headless: true });
+  const runId = Date.now().toString(36);
+
+  // =========================================================================
+  // ПОЛЬЗОВАТЕЛЬ: трекинг, граница, история, статистика, профиль, офлайн
+  // =========================================================================
+  const userGeo = { latitude: 53.67883, longitude: 23.83505, accuracy: 6 };
+  const { context, page, errors } = await openApp(browser, {
+    name: 'обычный пользователь',
+    initData: userInit,
+    geolocation: userGeo,
+  });
+
+  console.log('\n1. Карта и старт');
+  await step('4 вкладки, без админ-панели', async () => {
+    assert((await page.locator('.tabbar__btn').count()) === 4, 'должно быть 4 вкладки');
+    assert((await page.locator('.tabbar__btn[data-tab="admin"]').count()) === 0, 'админ-вкладка не должна показываться');
+  });
+  await step('карта, граница территории и элементы HUD отрисованы', async () => {
+    assert((await page.locator('.leaflet-overlay-pane path[stroke="#fbbf24"]').count()) >= 1, 'нет полигона территории');
+    for (const sel of ['#hud-steps', '#hud-time', '#hud-dist', '#hud-speed', '#hud-pace', '#hud-kcal', '#btn-start']) {
+      assert((await page.locator(sel).count()) === 1, `нет элемента ${sel}`);
+    }
+    assert((await page.locator('#hud-time').textContent()) === '00:00', 'таймер должен быть 00:00');
+    await page.screenshot({ path: join(SHOTS_DIR, '01-map-idle.png') });
+  });
+
+  await step('переключение слоя карты (спутник ↔ схема)', async () => {
+    await page.locator('#fab-layers').click();
+    await sleep(250);
+    assert((await page.locator('#fab-layers').getAttribute('aria-pressed')) === 'true', 'слой не переключился на схему');
+    await page.locator('#fab-layers').click();
+    await sleep(250);
+    assert((await page.locator('#fab-layers').getAttribute('aria-pressed')) === 'false', 'слой не вернулся к спутнику');
+  });
+
+  await step('перед стартом показывается предупреждение о фоне и экране', async () => {
+    await page.locator('#btn-start').click();
+    const sheet = page.locator('.modal-overlay .sheet');
+    await sheet.waitFor({ timeout: 3000 });
+    assert((await sheet.locator('.sheet__title').textContent()) === 'Важно перед стартом', 'неверный заголовок');
+    const text = await sheet.textContent();
+    assert(/не отслеживает в фоне/i.test(text), 'нет предупреждения о фоне');
+    assert(/Экран не будет гаснуть/i.test(text), 'нет предупреждения про экран');
+    assert((await sheet.locator('.notice-list li').count()) >= 5, 'мало пунктов');
+    await page.screenshot({ path: join(SHOTS_DIR, '02-notice.png') });
+    await sheet.locator('.btn', { hasText: 'Понятно, старт' }).click();
+    await waitStatus(page, 'Идёт запись');
+  });
+
+  await step('запрошены полноэкранный режим, запрет свайпа и подтверждение закрытия', async () => {
+    const calls = await page.evaluate(() => window.__tgCalls);
+    for (const call of ['disableVerticalSwipes', 'requestFullscreen', 'enableClosingConfirmation']) {
+      assert(calls.includes(call), `не вызван ${call}: ${JSON.stringify(calls)}`);
+    }
+  });
+
+  await step('шаги считаются по датчику движения (DeviceMotion), пометки «примерно» нет', async () => {
+    await startWalkSensor(page);
+    await sleep(2200);
+    const steps = num(await page.locator('#hud-steps').textContent());
+    assert(steps >= 2, `шагов слишком мало: ${steps}`);
+    assert(await page.locator('#est-badge').isHidden(), 'бейдж «примерно» не должен показываться при работающем датчике');
+  });
+
+  await step('движение внутри территории: дистанция, зелёный маршрут, таймер', async () => {
+    const base = { lat: 53.67883, lng: 23.83505 };
+    const positions = [];
+    for (let i = 1; i <= 7; i++) {
+      positions.push({ lat: base.lat + i * 0.000011, lng: base.lng + i * 0.000009 });
+    }
+    await walkGeo(context, positions, 300);
+    await sleep(700);
+    const dist = num(await page.locator('#hud-dist').textContent());
+    const time = await page.locator('#hud-time').textContent();
+    assert(dist >= 6, `дистанция слишком мала: ${dist} м`);
+    assert(digitStr(time).length > 0 && time !== '00:00', `таймер не идёт: ${time}`);
+    assert((await page.locator('.leaflet-overlay-pane path[stroke="#22c55e"]').count()) >= 1, 'нет зелёной линии маршрута');
+    const speed = await page.locator('#hud-speed').textContent();
+    assert(speed !== '0,0 км/ч', `скорость не отображается: ${speed}`);
+    await page.screenshot({ path: join(SHOTS_DIR, '03-map-tracking.png') });
+  });
+
+  await step('пауза останавливает таймер и шаги, «Продолжить» возобновляет', async () => {
+    await page.locator('#btn-pause').click();
+    await waitStatus(page, 'Пауза');
+    const t1 = await page.locator('#hud-time').textContent();
+    const s1 = num(await page.locator('#hud-steps').textContent());
+    await sleep(1300);
+    const t2 = await page.locator('#hud-time').textContent();
+    const s2 = num(await page.locator('#hud-steps').textContent());
+    assert(t1 === t2, `таймер шёл на паузе: ${t1} → ${t2}`);
+    assert(s1 === s2, `шаги считались на паузе: ${s1} → ${s2}`);
+    assert((await page.locator('#btn-pause').textContent()).includes('Продолжить'), 'кнопка должна стать «Продолжить»');
+    await page.locator('#btn-pause').click();
+    await waitStatus(page, 'Идёт запись');
+  });
+
+  await step('стоп: подтверждение, итоги, сохранение на сервере', async () => {
+    const before = (await api('/api/workouts', userInit)).data.workouts.length;
+    await page.locator('#btn-stop').click();
+    const confirmSheet = page.locator('.modal-overlay .sheet');
+    await confirmSheet.waitFor({ timeout: 3000 });
+    assert((await confirmSheet.locator('.sheet__title').textContent()) === 'Завершить тренировку?', 'нет подтверждения стопа');
+    await confirmSheet.locator('.btn', { hasText: 'Завершить' }).click();
+    await page.waitForFunction(() => document.querySelector('.sheet__title')?.textContent === 'Тренировка завершена', null, { timeout: 5000 });
+    const text = await page.locator('.sheet').textContent();
+    assert(text.includes('Тренировка сохранена'), 'нет сообщения о сохранении');
+    assert(num(await page.locator('.summary-hero__value').textContent()) >= 2, 'в итогах нет шагов');
+    await page.screenshot({ path: join(SHOTS_DIR, '05-summary.png') });
+    await page.locator('.sheet .btn', { hasText: 'Готово' }).click();
+    await waitStatus(page, 'Готов к старту');
+    await sleep(500);
+    const calls = await page.evaluate(() => window.__tgCalls);
+    assert(calls.includes('disableClosingConfirmation'), 'подтверждение закрытия не отключено после стопа');
+    const after = (await api('/api/workouts', userInit)).data.workouts.length;
+    assert(after === before + 1, `тренировка не сохранилась на сервере (${before} → ${after})`);
+    assert((await page.locator('.leaflet-overlay-pane path[stroke="#22c55e"]').count()) === 0, 'маршрут не очистился после стопа');
+  });
+
+  console.log('\n2. Выход за границу территории');
+  await step('старт у восточной границы и выход за буфер 10 м → авто-пауза', async () => {
+    const lat = 53.67883;
+    const edge = eastEdgeLng();
+    const mPerLng = 111320 * Math.cos((lat * Math.PI) / 180);
+    const stepLng = 1.8 / mPerLng;
+    const startLng = edge - 4 / mPerLng;
+    await context.setGeolocation({ latitude: lat, longitude: startLng, accuracy: 6 });
+    await sleep(300);
+    await confirmStart(page);
+    await waitStatus(page, 'Идёт запись');
+
+    const outPositions = [];
+    for (let k = 1; k <= 9; k++) outPositions.push({ lat, lng: startLng + k * stepLng });
+    await walkGeo(context, outPositions, 300);
+    await sleep(400);
+
+    await waitStatus(page, 'Вне территории — пауза');
+    assert(await page.locator('#zone-banner').isVisible(), 'баннер «вне территории» не показан');
+    assert((await page.locator('.leaflet-overlay-pane path[stroke="#fb923c"]').count()) >= 1, 'нет оранжевого пунктира снаружи');
+    await page.screenshot({ path: join(SHOTS_DIR, '08-map-outside.png') });
+
+    const t1 = await page.locator('#hud-time').textContent();
+    const d1 = num(await page.locator('#hud-dist').textContent());
+    await sleep(1400);
+    const t2 = await page.locator('#hud-time').textContent();
+    const d2 = num(await page.locator('#hud-dist').textContent());
+    assert(t1 === t2, `таймер шёл вне территории: ${t1} → ${t2}`);
+    assert(d1 === d2, `дистанция росла вне территории: ${d1} → ${d2}`);
+
+    // возвращаемся тем же темпом
+    const backPositions = [];
+    for (let k = 8; k >= -3; k--) backPositions.push({ lat, lng: startLng + k * stepLng });
+    await walkGeo(context, backPositions, 300);
+    await sleep(500);
+
+    await waitStatus(page, 'Идёт запись');
+    assert(await page.locator('#zone-banner').isHidden(), 'баннер вне территории не скрылся');
+    const d3 = num(await page.locator('#hud-dist').textContent());
+    assert(d3 > d2, `после возврата дистанция не продолжила расти: ${d2} → ${d3}`);
+    assert((await page.locator('.leaflet-overlay-pane path[stroke="#22c55e"]').count()) >= 2, 'маршрут должен разбиться на 2 зелёных сегмента');
+    await page.screenshot({ path: join(SHOTS_DIR, '09-map-returned.png') });
+  });
+
+  await step('завершение второй тренировки', async () => {
+    await page.locator('#btn-stop').click();
+    const confirmSheet = page.locator('.modal-overlay .sheet');
+    await confirmSheet.locator('.btn', { hasText: 'Завершить' }).click();
+    await page.waitForFunction(() => document.querySelector('.sheet__title')?.textContent === 'Тренировка завершена', null, { timeout: 5000 });
+    await page.locator('.sheet .btn', { hasText: 'Готово' }).click();
+    await waitStatus(page, 'Готов к старту');
+  });
+
+  console.log('\n3. История и маршрут');
+  await step('история показывает тренировки, карточка открывает маршрут на карте', async () => {
+    await page.locator('.tabbar__btn[data-tab="history"]').click();
+    await page.locator('.workout-card').first().waitFor({ timeout: 4000 });
+    assert((await page.locator('.workout-card').count()) >= 2, 'в истории меньше двух тренировок');
+    const firstText = await page.locator('.workout-card').first().textContent();
+    assert(/шаг/.test(firstText) && /км|м/.test(firstText), 'в карточке нет метрик');
+    await page.screenshot({ path: join(SHOTS_DIR, '06-history.png') });
+
+    await page.locator('.workout-card').first().click();
+    await page.locator('.sheet .detail-map.leaflet-container').waitFor({ timeout: 5000 });
+    await sleep(600);
+    assert((await page.locator('.detail-map .leaflet-overlay-pane path').count()) >= 1, 'на мини-карте нет маршрута');
+    await page.screenshot({ path: join(SHOTS_DIR, '07-history-detail.png') });
+    await page.locator('.sheet .btn', { hasText: 'Закрыть' }).click();
+    await sleep(300);
+  });
+
+  console.log('\n4. Статистика');
+  await step('цель по шагам, переключение периодов, диаграмма и таблица', async () => {
+    await page.locator('.tabbar__btn[data-tab="stats"]').click();
+    await page.locator('.goal-card').waitFor({ timeout: 4000 });
+    assert(/из\s+[\d\s\u00a0]+\s+шаг/.test(await page.locator('.goal-info').textContent()), 'нет подписи цели');
+    await page.locator('.chart-svg').waitFor({ timeout: 3000 });
+
+    await page.locator('#stats-periods [data-period="week"]').click();
+    await sleep(150);
+    assert((await page.locator('.bar-hit').count()) === 7, 'на неделе должно быть 7 столбцов');
+    assert((await page.locator('.chart-goal').count()) === 1, 'нет линии цели');
+    await page.screenshot({ path: join(SHOTS_DIR, '12-stats-week.png') });
+
+    // подсказка при наведении/тапе
+    const todayHit = page.locator('.bar-hit').last();
+    await todayHit.scrollIntoViewIfNeeded();
+    await todayHit.hover({ force: true });
+    await sleep(150);
+    const tipVisible = await page.evaluate(() => {
+      const tip = document.querySelector('.chart-tip');
+      return !!tip && !tip.hidden;
+    });
+    if (!tipVisible) {
+      await todayHit.click({ force: true });
+      await sleep(150);
+    }
+    assert(await page.evaluate(() => !document.querySelector('.chart-tip')?.hidden), 'подсказка диаграммы не появилась');
+    await page.screenshot({ path: join(SHOTS_DIR, '13-stats-week-tip.png') });
+
+    await page.locator('.chart-table summary').click();
+    assert((await page.locator('.chart-table tbody tr').count()) === 7, 'в таблице должно быть 7 строк');
+
+    await page.locator('#stats-periods [data-period="month"]').click();
+    await sleep(150);
+    const daysInMonth = Number(new Intl.DateTimeFormat('en', { month: 'numeric', year: 'numeric', timeZone: 'Europe/Moscow' }).format(new Date()) ? new Date(new Date().getFullYear(), new Date().getMonth() + 1, 0).getDate() : 30);
+    assert(daysInMonth >= 28, 'не удалось определить число дней');
+    assert((await page.locator('.bar-hit').count()) >= 28, 'в месяце мало столбцов');
+
+    await page.locator('#stats-periods [data-period="day"]').click();
+    await sleep(150);
+    assert((await page.locator('.bar-hit').count()) === 7, 'за день должно быть 7 последних дней');
+    assert((await page.locator('.goal-info__hero').textContent()).length > 0, 'нет героя-числа');
+  });
+
+  console.log('\n5. Профиль');
+  await step('профиль: пересчёт шага по росту и сохранение веса', async () => {
+    await page.locator('.tabbar__btn[data-tab="profile"]').click();
+    await page.locator('#profile-form').waitFor({ timeout: 3000 });
+    await page.locator('#pf-height').fill('180');
+    await page.locator('#pf-calc-step').click();
+    const stepVal = Number(await page.locator('#pf-step').inputValue());
+    assert(Math.abs(stepVal - 74.3) < 0.2, `длина шага по росту 180 см: ${stepVal}`);
+    await page.locator('#pf-weight').fill('78.5');
+    await page.locator('#pf-save').click();
+    await page.locator('.toast', { hasText: 'Профиль сохранён' }).waitFor({ timeout: 4000 });
+    await page.screenshot({ path: join(SHOTS_DIR, '11-profile.png') });
+    const check = await api('/api/auth', userInit);
+    assert(check.data.user.weight_kg === 78.5, `вес не сохранился: ${check.data.user.weight_kg}`);
+  });
+
+  console.log('\n6. Офлайн-режим и очередь отправки');
+  await step('без сети тренировка сохраняется локально, после возврата сети — отправляется', async () => {
+    await page.locator('.tabbar__btn[data-tab="map"]').click();
+    await sleep(300);
+    await context.setOffline(true);
+    await sleep(400);
+
+    await context.setGeolocation({ latitude: 53.67875, longitude: 23.8350, accuracy: 6 });
+    await sleep(300);
+    await confirmStart(page);
+    await waitStatus(page, 'Идёт запись');
+    const positions = [];
+    for (let i = 1; i <= 5; i++) positions.push({ lat: 53.67875 + i * 0.000011, lng: 23.8350 + i * 0.000008 });
+    await walkGeo(context, positions, 300);
+    await sleep(500);
+
+    await page.locator('#btn-stop').click();
+    const confirmSheet = page.locator('.modal-overlay .sheet');
+    await confirmSheet.locator('.btn', { hasText: 'Завершить' }).click();
+    await page.waitForFunction(() => document.querySelector('.sheet__title')?.textContent === 'Тренировка завершена', null, { timeout: 6000 });
+    const summaryText = await page.locator('.sheet').textContent();
+    assert(summaryText.includes('Нет сети') || summaryText.includes('сохранена на устройстве'), 'нет сообщения об офлайн-сохранении');
+    await page.screenshot({ path: join(SHOTS_DIR, '10-summary-offline.png') });
+    await page.locator('.sheet .btn', { hasText: 'Готово' }).click();
+    await waitStatus(page, 'Готов к старту');
+
+    await page.locator('.tabbar__btn[data-tab="history"]').click();
+    await page.locator('.workout-card').first().waitFor({ timeout: 3000 });
+    assert((await page.locator('.badge-pending').count()) >= 1, 'нет пометки «ожидает отправки»');
+    const note = await page.locator('.page-header .header-note').textContent();
+    assert(/Офлайн/.test(note) && /очеред/i.test(note), `некорректная заметка в шапке: ${note}`);
+
+    const before = (await api('/api/workouts', userInit)).data.workouts.length;
+    await context.setOffline(false);
+    await page.waitForFunction(() => document.querySelectorAll('.badge-pending').length === 0, null, { timeout: 8000 });
+    await sleep(300);
+    const after = (await api('/api/workouts', userInit)).data.workouts.length;
+    assert(after === before + 1, `офлайн-тренировка не долетела на сервер (${before} → ${after})`);
+    assert((await page.locator('.page-header .header-note').count()) === 0, 'заметка об офлайне не исчезла');
+    await page.screenshot({ path: join(SHOTS_DIR, '14-history-after-sync.png') });
+  });
+
+  await step('восстановление тренировки после закрытия/перезагрузки приложения', async () => {
+    await page.locator('.tabbar__btn[data-tab="map"]').click();
+    await sleep(300);
+    await context.setGeolocation({ latitude: 53.6789, longitude: 23.8349, accuracy: 6 });
+    await sleep(300);
+    await confirmStart(page);
+    await waitStatus(page, 'Идёт запись');
+    const positions = [];
+    for (let i = 1; i <= 5; i++) positions.push({ lat: 53.6789 + i * 0.000011, lng: 23.8349 + i * 0.000008 });
+    await walkGeo(context, positions, 300);
+    await sleep(500);
+    const distBefore = num(await page.locator('#hud-dist').textContent());
+    const stepsBefore = num(await page.locator('#hud-steps').textContent());
+    assert(distBefore >= 4, `до перезагрузки слишком малая дистанция: ${distBefore}`);
+
+    // ждём автосохранение (каждые 3 с), затем «закрываем» приложение
+    await sleep(3300);
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.locator('#shell:not([hidden])').waitFor({ timeout: 10000 });
+    const sheet = page.locator('.modal-overlay .sheet');
+    await sheet.waitFor({ timeout: 5000 });
+    assert((await sheet.locator('.sheet__title').textContent()) === 'Найдена незавершённая тренировка', 'нет предложения восстановить тренировку');
+    const restoreText = await sheet.textContent();
+    assert(restoreText.includes('Восстановить') && restoreText.includes('Удалить'), 'нет кнопок восстановления');
+    await page.screenshot({ path: join(SHOTS_DIR, '18-restore-prompt.png') });
+    await sheet.locator('.btn', { hasText: 'Восстановить' }).click();
+    await waitStatus(page, 'Идёт запись', 8000);
+    await sleep(600);
+    const distAfter = num(await page.locator('#hud-dist').textContent());
+    const stepsAfter = num(await page.locator('#hud-steps').textContent());
+    assert(Math.abs(distAfter - distBefore) <= 2, `дистанция не восстановилась: ${distBefore} → ${distAfter}`);
+    assert(stepsAfter >= stepsBefore, `шаги не восстановились: ${stepsBefore} → ${stepsAfter}`);
+    assert((await page.locator('.leaflet-overlay-pane path[stroke="#22c55e"]').count()) >= 1, 'маршрут не восстановлен на карте');
+    const calls = await page.evaluate(() => window.__tgCalls);
+    assert(calls.includes('enableClosingConfirmation'), 'подтверждение закрытия не включено после восстановления');
+    await page.screenshot({ path: join(SHOTS_DIR, '19-restored.png') });
+
+    await page.locator('#btn-stop').click();
+    const confirmSheet = page.locator('.modal-overlay .sheet');
+    await confirmSheet.locator('.btn', { hasText: 'Завершить' }).click();
+    await page.waitForFunction(() => document.querySelector('.sheet__title')?.textContent === 'Тренировка завершена', null, { timeout: 6000 });
+    await page.locator('.sheet .btn', { hasText: 'Готово' }).click();
+    await waitStatus(page, 'Готов к старту');
+  });
+
+  await step('без датчика шаги оцениваются по дистанции и подписываются «примерно»', async () => {
+    await context.setGeolocation({ latitude: 53.6789, longitude: 23.8349, accuracy: 6 });
+    await sleep(300);
+    await confirmStart(page);
+    await waitStatus(page, 'Идёт запись');
+    const positions = [];
+    for (let i = 1; i <= 5; i++) positions.push({ lat: 53.6789 + i * 0.000011, lng: 23.8349 + i * 0.000008 });
+    await walkGeo(context, positions, 300);
+    // датчик движения не шлёт данные — через 6 секунд должен включиться режим оценки
+    await sleep(6400);
+    assert(await page.locator('#est-badge').isVisible(), 'пометка «примерно» не показана');
+    assert((await page.locator('#est-badge').textContent()).includes('примерно'), 'нет подписи «примерно»');
+    const steps = num(await page.locator('#hud-steps').textContent());
+    const dist = num(await page.locator('#hud-dist').textContent());
+    assert(steps > 0 && dist > 0, `нет оценки шагов: шаги=${steps}, дистанция=${dist}`);
+    await page.screenshot({ path: join(SHOTS_DIR, '20-map-estimated.png') });
+
+    await page.locator('#btn-stop').click();
+    const confirmSheet = page.locator('.modal-overlay .sheet');
+    await confirmSheet.locator('.btn', { hasText: 'Завершить' }).click();
+    await page.waitForFunction(() => document.querySelector('.sheet__title')?.textContent === 'Тренировка завершена', null, { timeout: 6000 });
+    const text = await page.locator('.sheet').textContent();
+    assert(text.includes('примерно'), 'в итогах нет пометки «примерно»');
+    await page.locator('.sheet .btn', { hasText: 'Готово' }).click();
+    await waitStatus(page, 'Готов к старту');
+  });
+
+  await step('нет ошибок в консоли и необработанных исключений (пользователь)', async () => {
+    assert(errors.length === 0, `ошибки страницы:\n${errors.join('\n')}`);
+  });
+  await context.close();
+
+  // =========================================================================
+  // АДМИНИСТРАТОР: ручные записи и редактор территории
+  // =========================================================================
+  const adminGeo = { latitude: 53.67883, longitude: 23.83505, accuracy: 6 };
+  const adminApp = await openApp(browser, {
+    name: 'администратор',
+    initData: adminInit,
+    geolocation: adminGeo,
+  });
+  const ap = adminApp.page;
+
+  console.log('\n7. Админ-панель: ручные записи');
+  await step('вкладка «Админ» есть только у администратора', async () => {
+    assert((await ap.locator('.tabbar__btn').count()) === 5, 'у админа должно быть 5 вкладок');
+    assert((await ap.locator('.tabbar__btn[data-tab="admin"]').count()) === 1, 'нет вкладки админ');
+  });
+
+  const manualNote = `UI тест ${runId}`;
+  let createdId = null;
+
+  await step('добавление ручной записи через форму', async () => {
+    await ap.locator('.tabbar__btn[data-tab="admin"]').click();
+    await ap.locator('#manual-form').waitFor({ timeout: 4000 });
+    await ap.locator('#mf-date').fill(todayKeyMoscow());
+    await ap.locator('#mf-steps').fill('1234');
+    await ap.locator('#mf-dist').fill('0.9');
+    await ap.locator('#mf-time').fill('12');
+    await ap.locator('#mf-note').fill(manualNote);
+    await ap.locator('#mf-submit').click();
+    await ap.locator('.toast', { hasText: 'Запись добавлена' }).waitFor({ timeout: 4000 });
+    await ap.locator('.admin-entry', { hasText: manualNote }).waitFor({ timeout: 4000 });
+    await ap.screenshot({ path: join(SHOTS_DIR, '15-admin-manual.png') });
+
+    const list = await api('/api/admin/manual', adminInit);
+    const entry = list.data.entries.find((e) => e.note === manualNote);
+    assert(entry, 'запись не найдена на сервере');
+    createdId = entry.id;
+    assert(entry.steps === 1234 && entry.distance_m === 900 && entry.duration_s === 720, `поля не совпали: ${JSON.stringify(entry)}`);
+    assert(entry.manual_date === todayKeyMoscow(), 'дата не совпала');
+    assert(entry.source === 'manual', 'тип должен быть manual');
+  });
+
+  await step('редактирование ручной записи', async () => {
+    const row = ap.locator('.admin-entry', { hasText: manualNote });
+    await row.locator('[data-action="edit"]').click();
+    assert((await ap.locator('#mf-steps').inputValue()) === '1234', 'форма не заполнилась для редактирования');
+    assert((await ap.locator('#mf-submit').textContent()) === 'Сохранить изменения', 'кнопка не переключилась в режим правки');
+    await ap.locator('#mf-steps').fill('2000');
+    await ap.locator('#mf-submit').click();
+    await ap.locator('.toast', { hasText: 'Запись обновлена' }).waitFor({ timeout: 4000 });
+    await ap.waitForFunction(
+      (id) => (document.querySelector(`.admin-entry[data-id="${id}"]`)?.textContent || '').replace(/\s+/g, ' ').includes('2 000'),
+      createdId,
+      { timeout: 4000 },
+    );
+    const list = await api('/api/admin/manual', adminInit);
+    const entry = list.data.entries.find((e) => e.id === createdId);
+    assert(entry && entry.steps === 2000, `изменение не сохранилось: ${JSON.stringify(entry)}`);
+  });
+
+  await step('ручная запись входит в общую статистику (с пометкой «вручную»)', async () => {
+    await ap.locator('.tabbar__btn[data-tab="stats"]').click();
+    await ap.locator('.goal-card').waitFor({ timeout: 4000 });
+    const hero = num(await ap.locator('.goal-info__hero').textContent());
+    assert(hero === 2000, `в статистике за сегодня должно быть 2 000 шагов, получено ${hero}`);
+    const weekTotal = num(await ap.locator('.stat-tile').first().locator('.stat-tile__value').textContent());
+    assert(weekTotal >= 2000, `недельная статистика не учитывает ручную запись: ${weekTotal}`);
+    await ap.locator('.tabbar__btn[data-tab="admin"]').click();
+    await ap.locator(`.admin-entry[data-id="${createdId}"]`).waitFor({ timeout: 5000 });
+  });
+
+  await step('удаление ручной записи с подтверждением', async () => {
+    const row = ap.locator(`.admin-entry[data-id="${createdId}"]`);
+    await row.locator('[data-action="delete"]').click();
+    const sheet = ap.locator('.modal-overlay .sheet');
+    await sheet.waitFor({ timeout: 3000 });
+    assert((await sheet.locator('.sheet__title').textContent()) === 'Удалить ручную запись?', 'нет подтверждения удаления');
+    await sheet.locator('.btn', { hasText: 'Удалить' }).click();
+    await ap.locator('.toast', { hasText: 'Запись удалена' }).waitFor({ timeout: 4000 });
+    await ap.waitForFunction((id) => !document.querySelector(`.admin-entry[data-id="${id}"]`), createdId, { timeout: 4000 });
+    const list = await api('/api/admin/manual', adminInit);
+    assert(!list.data.entries.some((e) => e.id === createdId), 'запись не удалена на сервере');
+  });
+
+  console.log('\n8. Админ-панель: редактор территории');
+  await step('карта территории: 4 вершины и список точек', async () => {
+    await ap.locator('#admin-tabs [data-admin-tab="territory"]').click();
+    await ap.locator('#admin-map.leaflet-container').waitFor({ timeout: 5000 });
+    await sleep(700);
+    assert((await ap.locator('.vtx-icon').count()) === 4, `ожидалось 4 маркера, получено ${await ap.locator('.vtx-icon').count()}`);
+    assert((await ap.locator('.territory-row').count()) === 4, 'в списке должно быть 4 точки');
+    await ap.screenshot({ path: join(SHOTS_DIR, '16-admin-territory.png') });
+  });
+
+  await step('клик по карте добавляет точку, перетаскивание меняет координаты, удаление убирает', async () => {
+    const mapBox = await ap.locator('#admin-map').boundingBox();
+    // клик в левом нижнем углу карты (вдали от маркеров и кнопок зума)
+    await ap.mouse.click(mapBox.x + 36, mapBox.y + mapBox.height - 40);
+    await ap.waitForFunction(() => document.querySelectorAll('.vtx-icon').length === 5, null, { timeout: 3000 });
+    assert((await ap.locator('.territory-row').count()) === 5, 'новая точка не попала в список');
+
+    const firstBefore = await ap.locator('.territory-row__coords').first().textContent();
+    const marker = ap.locator('.vtx-icon').first();
+    const box = await marker.boundingBox();
+    const cx = box.x + box.width / 2;
+    const cy = box.y + box.height / 2;
+    await ap.mouse.move(cx, cy);
+    await ap.mouse.down();
+    await ap.mouse.move(cx + 22, cy + 14, { steps: 6 });
+    await ap.mouse.up();
+    await sleep(400);
+    const firstAfter = await ap.locator('.territory-row__coords').first().textContent();
+    assert(firstAfter !== firstBefore, `координаты вершины не изменились после перетаскивания (${firstBefore})`);
+    assert((await ap.locator('.vtx-icon').count()) === 5, 'количество маркеров изменилось после перетаскивания');
+
+    await ap.locator('.territory-row').last().locator('[data-action="remove"]').click();
+    await ap.waitForFunction(() => document.querySelectorAll('.vtx-icon').length === 4, null, { timeout: 3000 });
+    assert((await ap.locator('.territory-row').count()) === 4, 'точка не удалилась из списка');
+  });
+
+  await step('«По умолчанию» и сохранение границы на сервере', async () => {
+    await ap.locator('#terr-default').click();
+    await sleep(400);
+    assert((await ap.locator('.territory-row__coords').first().textContent()).trim() === '53.679728, 23.834515', 'граница по умолчанию не подставилась');
+    await ap.screenshot({ path: join(SHOTS_DIR, '17-admin-territory-edited.png') });
+    await ap.locator('#terr-save').click();
+    await ap.locator('.toast', { hasText: 'Граница территории обновлена' }).waitFor({ timeout: 4000 });
+    const terr = await api('/api/territory', adminInit);
+    assert(terr.data.points.length === 4 && terr.data.points[0].lat === 53.679728 && terr.data.points[0].lng === 23.834515, 'граница на сервере не совпала');
+  });
+
+  await step('статистика и история у админа открываются без ошибок', async () => {
+    await ap.locator('.tabbar__btn[data-tab="stats"]').click();
+    await ap.locator('.goal-card').waitFor({ timeout: 4000 });
+    await ap.locator('.tabbar__btn[data-tab="history"]').click();
+    await ap.locator('.page-header h1', { hasText: 'История' }).waitFor({ timeout: 4000 });
+  });
+
+  await step('нет ошибок в консоли и необработанных исключений (админ)', async () => {
+    assert(adminApp.errors.length === 0, `ошибки страницы:\n${adminApp.errors.join('\n')}`);
+  });
+
+  await adminApp.context.close();
+  await browser.close();
+
+  console.log(`\nИтог E2E: ${results.passed} успешно, ${results.failed.length} с ошибками.`);
+  if (results.failed.length) {
+    for (const f of results.failed) console.log(`\n✗ ${f.name}\n${f.err?.stack || f.err}`);
+    process.exit(1);
+  }
+}
+
+main().catch((err) => {
+  console.error('E2E crashed:', err);
+  process.exit(1);
+});

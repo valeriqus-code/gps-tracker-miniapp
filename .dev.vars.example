@@ -1,0 +1,5 @@
+# Скопируйте в .dev.vars (файл в .gitignore) и подставьте свои значения.
+# Для продакшена задайте эти значения через `wrangler secret put ...`.
+BOT_TOKEN=123456789:AAExampleTokenFromBotFather
+ADMIN_IDS=123456789
+TELEGRAM_WEBHOOK_SECRET=change-me-to-a-long-random-string

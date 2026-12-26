@@ -1,0 +1,541 @@
+// Экран 1: карта (спутник/схема), граница территории, HUD и управление тренировкой.
+import {
+  escapeHtml, formatNumber, formatDuration, formatDurationWords, formatDistance, formatSpeed,
+  formatPace, formatCalories, toast, openSheet, confirmDialog, vibrate, haptic, plural,
+} from '../ui.js';
+import { requestMotionPermission } from '../steps.js';
+
+const CENTER = [53.67883, 23.83505];
+
+const TILE_SATELLITE =
+  'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
+const TILE_LABELS =
+  'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}';
+const TILE_OSM = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+
+const STATUS_TEXT = {
+  idle: 'Готов к старту',
+  searching: 'Поиск GPS…',
+  running: 'Идёт запись',
+  paused: 'Пауза',
+  outside: 'Вне территории — пауза',
+};
+
+const INSIDE_STYLE = { color: '#22c55e', weight: 4.5, opacity: 0.95, lineJoin: 'round', lineCap: 'round', interactive: false };
+const OUTSIDE_STYLE = { color: '#fb923c', weight: 3, opacity: 0.9, dashArray: '3 7', lineJoin: 'round', lineCap: 'round', interactive: false };
+
+const NOTICE_HTML = `
+  <ul class="notice-list">
+    <li><b>Приложение не отслеживает в фоне.</b> Когда экран выключен или Mini App свёрнут, GPS-запись останавливается. Держите приложение открытым.</li>
+    <li><b>Экран не будет гаснуть</b> во время тренировки — мы запросим блокировку сна (Wake Lock). На некоторых устройствах это недоступно.</li>
+    <li><b>Засчитывается только территория стадиона</b> (жёлтая граница + запас GPS 10 м). Вышли за границу — таймер автоматически встаёт на паузу, вернулись — продолжается. Время и путь снаружи не учитываются.</li>
+    <li>Точки с <b>погрешностью хуже 25 м</b> и скачки быстрее <b>25 км/ч</b> отбрасываются.</li>
+    <li><b>Шаги</b> считаются по акселерометру. Если датчик недоступен, они оцениваются по дистанции и длине шага и помечаются «≈ примерно».</li>
+    <li>Прогресс сохраняется каждые 3 секунды — после закрытия тренировку можно восстановить.</li>
+  </ul>`;
+
+const TEMPLATE = `
+  <div class="map-wrap">
+    <div id="leaflet-map" class="leaflet-map"></div>
+
+    <div class="hud" id="hud">
+      <div class="hud-top">
+        <span class="status-chip" id="status-chip" data-status="idle"><i class="dot"></i><span id="status-text">Готов к старту</span></span>
+        <span class="hud-badges">
+          <span class="badge badge-est" id="est-badge" hidden>≈ примерно</span>
+          <span class="badge" id="gps-badge">GPS</span>
+        </span>
+      </div>
+      <div class="hud-main">
+        <div class="hud-cell hud-cell--big"><span class="hud-label">Шаги</span><span class="hud-value" id="hud-steps">0</span></div>
+        <div class="hud-cell"><span class="hud-label">Время</span><span class="hud-value" id="hud-time">00:00</span></div>
+        <div class="hud-cell"><span class="hud-label">Дистанция</span><span class="hud-value" id="hud-dist">0 м</span></div>
+      </div>
+      <div class="hud-sub">
+        <div><span>Скорость</span><b id="hud-speed">0,0 км/ч</b></div>
+        <div><span>Темп</span><b id="hud-pace">—</b></div>
+        <div><span>Калории</span><b id="hud-kcal">0 ккал</b></div>
+      </div>
+    </div>
+
+    <div class="zone-banner" id="zone-banner" hidden>⚠ Вы вне территории — отсчёт на паузе. Вернитесь в зону.</div>
+    <div class="gps-warning" id="gps-warning" hidden></div>
+
+    <div class="map-fabs">
+      <button type="button" class="fab is-active" id="fab-locate" aria-label="Центрировать на мне" title="Центрировать на мне"></button>
+      <button type="button" class="fab" id="fab-layers" aria-label="Переключить слой карты" aria-pressed="false" title="Спутник / схема"></button>
+    </div>
+
+    <div class="controls">
+      <button type="button" class="btn-track btn-start" id="btn-start">Старт</button>
+      <button type="button" class="btn-track btn-pause" id="btn-pause" hidden>Пауза</button>
+      <button type="button" class="btn-track btn-stop" id="btn-stop" hidden>Стоп</button>
+    </div>
+  </div>`;
+
+function pluralSteps(n) {
+  return plural(n, 'шаг', 'шага', 'шагов');
+}
+
+export function initMapView(container, ctx) {
+  const L = window.L;
+  const tracker = ctx.tracker;
+  container.innerHTML = TEMPLATE;
+
+  const $ = (sel) => container.querySelector(sel);
+  const refs = {
+    mapEl: $('#leaflet-map'),
+    statusChip: $('#status-chip'),
+    statusText: $('#status-text'),
+    estBadge: $('#est-badge'),
+    gpsBadge: $('#gps-badge'),
+    steps: $('#hud-steps'),
+    time: $('#hud-time'),
+    dist: $('#hud-dist'),
+    speed: $('#hud-speed'),
+    pace: $('#hud-pace'),
+    kcal: $('#hud-kcal'),
+    zoneBanner: $('#zone-banner'),
+    gpsWarning: $('#gps-warning'),
+    fabLocate: $('#fab-locate'),
+    fabLayers: $('#fab-layers'),
+    btnStart: $('#btn-start'),
+    btnPause: $('#btn-pause'),
+    btnStop: $('#btn-stop'),
+  };
+  refs.fabLocate.innerHTML = ctx.icons.locate;
+  refs.fabLayers.innerHTML = ctx.icons.layers;
+
+  // ------------------------------------------------------------------ карта
+
+  const map = L.map(refs.mapEl, {
+    zoomControl: false,
+    attributionControl: false,
+    minZoom: 14,
+    maxZoom: 20,
+  });
+  map.setView(CENTER, 17);
+
+  // Атрибуция — в левом нижнем углу, над панелью кнопок «Старт/Пауза/Стоп»
+  L.control.attribution({ position: 'bottomleft', prefix: false }).addTo(map);
+
+  const labelsPane = map.createPane('labels');
+  labelsPane.style.zIndex = '350';
+  labelsPane.style.pointerEvents = 'none';
+  labelsPane.style.opacity = '0.9';
+
+  const satelliteLayer = L.tileLayer(TILE_SATELLITE, {
+    maxZoom: 20,
+    maxNativeZoom: 19,
+    attribution: 'Спутник: Esri, Maxar, Earthstar Geographics',
+  }).addTo(map);
+  const labelsLayer = L.tileLayer(TILE_LABELS, {
+    pane: 'labels',
+    maxZoom: 20,
+    maxNativeZoom: 19,
+    attribution: '© Esri, HERE, Garmin, OpenStreetMap',
+  }).addTo(map);
+  const osmLayer = L.tileLayer(TILE_OSM, {
+    maxZoom: 20,
+    maxNativeZoom: 19,
+    attribution: '© OpenStreetMap contributors',
+  });
+
+  // ------------------------------------------------------------------ территория
+
+  let territoryPoints = ctx.getTerritory().map((p) => ({ lat: p.lat, lng: p.lng }));
+  const territoryLayer = L.polygon(
+    territoryPoints.map((p) => [p.lat, p.lng]),
+    {
+      color: '#fbbf24',
+      weight: 2.5,
+      opacity: 0.95,
+      fillColor: '#fbbf24',
+      fillOpacity: 0.07,
+      dashArray: '6 7',
+      lineJoin: 'round',
+      interactive: false,
+    },
+  ).addTo(map);
+
+  function setTerritory(points) {
+    territoryPoints = (points || []).map((p) => ({ lat: p.lat, lng: p.lng }));
+    territoryLayer.setLatLngs(territoryPoints.map((p) => [p.lat, p.lng]));
+  }
+
+  // ------------------------------------------------------------------ маршрут
+
+  const routeGroup = L.layerGroup().addTo(map);
+  const insideStore = [];
+  const outsideStore = [];
+
+  function syncSegments(segments, store, style) {
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      let item = store[i];
+      if (!item) {
+        item = store[i] = { poly: L.polyline([], style).addTo(routeGroup), count: 0 };
+      }
+      if (!seg || seg.length === 0) continue;
+      if (item.count === 0 || seg.length < item.count) {
+        item.poly.setLatLngs(seg.map((p) => [p[0], p[1]]));
+      } else if (seg.length > item.count) {
+        for (let k = item.count; k < seg.length; k++) item.poly.addLatLng([seg[k][0], seg[k][1]]);
+      } else {
+        continue;
+      }
+      item.count = seg.length;
+    }
+    while (store.length > segments.length) {
+      const item = store.pop();
+      routeGroup.removeLayer(item.poly);
+    }
+  }
+
+  function syncRoute() {
+    syncSegments(tracker.routeSegments, insideStore, INSIDE_STYLE);
+    syncSegments(tracker.outsideSegments, outsideStore, OUTSIDE_STYLE);
+  }
+
+  // ------------------------------------------------------------------ маркер позиции
+
+  const posIcon = L.divIcon({
+    className: 'pos-icon',
+    html: '<div class="pos-dot"><span class="pos-pulse"></span></div>',
+    iconSize: [24, 24],
+    iconAnchor: [12, 12],
+  });
+  const posMarker = L.marker(CENTER, { icon: posIcon, zIndexOffset: 1000, interactive: false, keyboard: false });
+  let posMarkerAdded = false;
+  const accuracyCircle = L.circle(CENTER, {
+    radius: 0,
+    color: '#38bdf8',
+    weight: 1,
+    opacity: 0.6,
+    fillColor: '#38bdf8',
+    fillOpacity: 0.12,
+    interactive: false,
+  });
+  let accuracyAdded = false;
+
+  let follow = true;
+  let satelliteOn = true;
+  let lastGeoError = '';
+
+  function onPosition({ lat, lng, accuracy, inside }) {
+    const ll = [lat, lng];
+    posMarker.setLatLng(ll);
+    if (!posMarkerAdded) {
+      posMarker.addTo(map);
+      posMarkerAdded = true;
+    }
+    if (Number.isFinite(accuracy)) {
+      accuracyCircle.setLatLng(ll).setRadius(Math.max(1, accuracy));
+      if (!accuracyAdded) {
+        accuracyCircle.addTo(map);
+        accuracyAdded = true;
+      }
+    }
+    posMarker.getElement()?.classList.toggle('pos-icon--outside', !inside);
+    if (follow) map.panTo(ll, { animate: true, duration: 0.35 });
+  }
+
+  map.on('dragstart', () => {
+    if (follow) {
+      follow = false;
+      updateLocateFab();
+    }
+  });
+
+  function updateLocateFab() {
+    refs.fabLocate.classList.toggle('is-active', follow);
+  }
+
+  refs.fabLocate.addEventListener('click', () => {
+    follow = true;
+    updateLocateFab();
+    map.invalidateSize();
+    const p = tracker.lastPoint;
+    if (p) map.setView([p.lat, p.lng], Math.max(map.getZoom(), 18), { animate: true });
+    else map.setView(CENTER, 17, { animate: true });
+  });
+
+  function applyLayer() {
+    if (satelliteOn) {
+      if (!map.hasLayer(satelliteLayer)) satelliteLayer.addTo(map);
+      if (!map.hasLayer(labelsLayer)) labelsLayer.addTo(map);
+      if (map.hasLayer(osmLayer)) map.removeLayer(osmLayer);
+    } else {
+      if (map.hasLayer(satelliteLayer)) map.removeLayer(satelliteLayer);
+      if (map.hasLayer(labelsLayer)) map.removeLayer(labelsLayer);
+      if (!map.hasLayer(osmLayer)) osmLayer.addTo(map);
+    }
+    refs.fabLayers.classList.toggle('is-active', !satelliteOn);
+    refs.fabLayers.setAttribute('aria-pressed', String(!satelliteOn));
+  }
+
+  refs.fabLayers.addEventListener('click', () => {
+    satelliteOn = !satelliteOn;
+    applyLayer();
+    toast(satelliteOn ? 'Слой: спутник' : 'Слой: схема', 'info', 1400);
+  });
+
+  // ------------------------------------------------------------------ HUD и кнопки
+
+  function gpsBadgeText() {
+    const t = tracker;
+    if (!t.started) return 'GPS';
+    if (t.gpsState === 'ok' && Number.isFinite(t.lastAccuracy)) return `±${Math.round(t.lastAccuracy)} м`;
+    if (t.gpsState === 'weak') return 'Слабый GPS';
+    if (t.gpsState === 'error') return 'Нет GPS';
+    return 'Поиск GPS';
+  }
+
+  function updateControls() {
+    const status = tracker.status;
+    const idle = status === 'idle';
+    refs.btnStart.hidden = !idle;
+    refs.btnPause.hidden = idle;
+    refs.btnStop.hidden = idle;
+    if (!idle) {
+      const paused = tracker.userPaused;
+      refs.btnPause.textContent = paused ? '▶ Продолжить' : '❚❚ Пауза';
+      refs.btnPause.classList.toggle('is-resume', paused);
+    }
+  }
+
+  function updateHud() {
+    const t = tracker;
+    refs.steps.textContent = formatNumber(t.steps);
+    refs.time.textContent = formatDuration(t.elapsedMs / 1000);
+    refs.dist.textContent = formatDistance(t.distanceM);
+    refs.speed.textContent = formatSpeed(t.isActive ? t.currentSpeedKmh : 0);
+    refs.pace.textContent = formatPace(t.paceSecPerKm);
+    refs.kcal.textContent = formatCalories(t.calories);
+
+    const estimated = t.started && t.stepsEstimated;
+    refs.estBadge.hidden = !estimated;
+
+    const status = t.status;
+    const runningWeak = status === 'running' && t.gpsState === 'weak';
+    refs.statusText.textContent = runningWeak ? 'Слабый сигнал GPS' : STATUS_TEXT[status];
+    refs.statusChip.dataset.status = status;
+    refs.zoneBanner.hidden = status !== 'outside';
+    refs.gpsBadge.textContent = gpsBadgeText();
+
+    let warn = '';
+    if (t.started) {
+      if (t.gpsState === 'error') warn = lastGeoError || 'Ошибка геолокации';
+      else if (t.gpsState === 'weak' && Number.isFinite(t.lastAccuracy)) {
+        warn = `Слабый сигнал GPS (точность ±${Math.round(t.lastAccuracy)} м) — точки не засчитываются`;
+      }
+    }
+    refs.gpsWarning.hidden = !warn;
+    refs.gpsWarning.textContent = warn;
+    updateControls();
+  }
+
+  async function beginWorkout() {
+    try { ctx.tg?.requestFullscreen?.(); } catch { /* старая версия клиента */ }
+    try { ctx.tg?.disableVerticalSwipes?.(); } catch { /* ignore */ }
+    // Первый await — запрос разрешения на датчики движения ещё в контексте жеста пользователя.
+    await requestMotionPermission();
+    follow = true;
+    updateLocateFab();
+    lastGeoError = '';
+    map.invalidateSize();
+    await tracker.start();
+    try { ctx.tg?.enableClosingConfirmation?.(); } catch { /* ignore */ }
+    haptic('success');
+  }
+
+  function summaryHtml(w, pending) {
+    const pace = w.distance_m > 15 ? formatPace(w.duration_s / (w.distance_m / 1000)) : '—';
+    return `
+      <div class="summary-hero">
+        <div class="summary-hero__value">${escapeHtml(formatNumber(w.steps))}</div>
+        <div class="summary-hero__label">${w.steps_estimated ? 'шагов (примерно)' : pluralSteps(w.steps)}</div>
+      </div>
+      <div class="stat-grid">
+        <div class="stat-tile"><div class="stat-tile__label">Дистанция</div><div class="stat-tile__value">${escapeHtml(formatDistance(w.distance_m))}</div></div>
+        <div class="stat-tile"><div class="stat-tile__label">Время</div><div class="stat-tile__value">${escapeHtml(formatDurationWords(w.duration_s))}</div></div>
+        <div class="stat-tile"><div class="stat-tile__label">Темп</div><div class="stat-tile__value">${escapeHtml(pace)}</div></div>
+        <div class="stat-tile"><div class="stat-tile__label">Калории</div><div class="stat-tile__value">${escapeHtml(formatCalories(w.calories))}</div></div>
+      </div>
+      <div class="save-state ${pending ? 'is-pending' : 'is-ok'}">${
+        pending
+          ? 'Нет сети — тренировка сохранена на устройстве и отправится автоматически, когда появится интернет.'
+          : '✓ Тренировка сохранена'
+      }</div>`;
+  }
+
+  async function finishWorkout() {
+    const workout = tracker.stop();
+    try { ctx.tg?.disableClosingConfirmation?.(); } catch { /* ignore */ }
+    follow = true;
+    updateLocateFab();
+    if (!workout) {
+      toast('Тренировка слишком короткая — запись не сохранена', 'info');
+      updateHud();
+      return;
+    }
+    haptic('success');
+    let pending = true;
+    try {
+      const res = await ctx.saveWorkout(workout);
+      pending = !!res?.pending;
+    } catch (err) {
+      console.error('Save workout failed:', err);
+      pending = true;
+    }
+    openSheet({
+      title: 'Тренировка завершена',
+      content: summaryHtml(workout, pending),
+      dismissible: true,
+      actions: [{ label: 'Готово', kind: 'primary', onClick: (close) => close() }],
+    });
+    updateHud();
+  }
+
+  // ------------------------------------------------------------------ обработчики кнопок
+
+  refs.btnStart.addEventListener('click', () => {
+    openSheet({
+      title: 'Важно перед стартом',
+      content: NOTICE_HTML,
+      dismissible: true,
+      actions: [
+        { label: 'Отмена', kind: 'secondary', onClick: (close) => close() },
+        {
+          label: 'Понятно, старт',
+          kind: 'primary',
+          onClick: (close) => {
+            close();
+            beginWorkout();
+          },
+        },
+      ],
+    });
+  });
+
+  refs.btnPause.addEventListener('click', () => {
+    if (tracker.userPaused) {
+      tracker.resume();
+      haptic('success');
+    } else {
+      tracker.pause();
+      vibrate(20);
+    }
+    updateHud();
+  });
+
+  refs.btnStop.addEventListener('click', async () => {
+    const ok = await confirmDialog({
+      title: 'Завершить тренировку?',
+      message: 'Тренировка будет сохранена в истории. Если вы ещё не прошли ни одного метра, запись не создастся.',
+      confirmLabel: 'Завершить',
+      cancelLabel: 'Продолжить',
+      danger: true,
+    });
+    if (ok) await finishWorkout();
+  });
+
+  // ------------------------------------------------------------------ события трекера
+
+  tracker.on('tick', updateHud);
+  tracker.on('state', () => {
+    if (tracker.status === 'searching') lastGeoError = '';
+    updateHud();
+  });
+  tracker.on('update', () => {
+    updateHud();
+    syncRoute();
+  });
+  tracker.on('position', onPosition);
+  tracker.on('sensor', () => updateHud());
+  tracker.on('gps-error', ({ message }) => {
+    lastGeoError = message || 'Ошибка геолокации';
+    updateHud();
+  });
+
+  tracker.on('zone', ({ inside, initial, paused }) => {
+    if (paused) return;
+    if (initial) {
+      if (!inside) {
+        toast('Вы вне территории стадиона — отсчёт на паузе', 'warn', 3400);
+        vibrate([80, 50, 80]);
+        haptic('warning');
+      }
+      return;
+    }
+    if (inside) {
+      toast('Вы вернулись на территорию — отсчёт продолжен', 'ok', 2600);
+      vibrate([30, 40, 30]);
+      haptic('success');
+    } else {
+      toast('Вы вышли за территорию — отсчёт на паузе', 'warn', 3400);
+      vibrate([120, 60, 120]);
+      haptic('warning');
+    }
+  });
+
+  updateHud();
+  syncRoute();
+
+  return {
+    setTerritory,
+    invalidate: () => map.invalidateSize(),
+    getMap: () => map,
+  };
+}
+
+/** Геометрия для мини-карты в истории/админке: рисует территорию и маршрут, вписывает в контейнер. */
+export function initStaticMap(el, { territory = [], route = [], center = CENTER, zoom = 17, interactive = false, showTerritory = true } = {}) {
+  const L = window.L;
+  const map = L.map(el, {
+    zoomControl: false,
+    attributionControl: false,
+    dragging: interactive,
+    touchZoom: interactive,
+    scrollWheelZoom: interactive,
+    doubleClickZoom: interactive,
+    boxZoom: false,
+    keyboard: false,
+    tap: interactive,
+  });
+  map.setView(center, zoom);
+
+  L.tileLayer(TILE_SATELLITE, { maxZoom: 20, maxNativeZoom: 19 }).addTo(map);
+  const labelsPane = map.createPane('labels');
+  labelsPane.style.zIndex = '350';
+  labelsPane.style.pointerEvents = 'none';
+  labelsPane.style.opacity = '0.9';
+  L.tileLayer(TILE_LABELS, { pane: 'labels', maxZoom: 20, maxNativeZoom: 19 }).addTo(map);
+
+  if (showTerritory && territory.length >= 3) {
+    L.polygon(territory.map((p) => [p.lat, p.lng]), {
+      color: '#fbbf24',
+      weight: 2,
+      opacity: 0.9,
+      fillColor: '#fbbf24',
+      fillOpacity: 0.06,
+      dashArray: '5 6',
+      interactive: false,
+    }).addTo(map);
+  }
+
+  const boundsPoints = [];
+  for (const seg of route || []) {
+    if (!Array.isArray(seg) || seg.length === 0) continue;
+    const pts = seg.map((p) => [p[0], p[1]]);
+    boundsPoints.push(...pts);
+    L.polyline(pts, { color: '#22c55e', weight: 4, opacity: 0.95, lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(map);
+  }
+  if (boundsPoints.length >= 2) {
+    try {
+      map.fitBounds(L.latLngBounds(boundsPoints), { padding: [22, 22], maxZoom: 19 });
+    } catch { /* ignore */ }
+  }
+  setTimeout(() => map.invalidateSize(), 60);
+  return map;
+}

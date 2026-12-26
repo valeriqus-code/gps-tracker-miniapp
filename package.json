@@ -1,0 +1,25 @@
+{
+  "name": "gps-tracker-miniapp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Telegram Mini App — GPS-трекер тренировок на стадионе (Cloudflare Workers + D1 + Leaflet)",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:migrate:local": "wrangler d1 migrations apply gps-tracker --local",
+    "db:migrate:remote": "wrangler d1 migrations apply gps-tracker --remote",
+    "webhook:set": "node scripts/set-webhook.mjs",
+    "test": "node --test test/",
+    "test:api": "node scripts/smoke-test.mjs",
+    "test:e2e": "node e2e/ui-smoke.mjs",
+    "check": "node scripts/check-syntax.mjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.66.1",
+    "wrangler": "^4.0.0"
+  }
+}
