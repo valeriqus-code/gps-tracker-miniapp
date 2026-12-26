@@ -258,7 +258,26 @@ async function main() {
   await check('ручная запись видна в общем списке тренировок админа', async () => {
     const r = await call('/api/workouts', { initData: adminInit });
     const w = r.data.workouts.find((x) => x.id === manualId);
-    assert(w && w.source === 'manual' && w.has_route === false, 'ручная запись не найдена');
+    assert(w && w.source === 'manual' && w.has_route === true, 'ручная запись не найдена или без маршрута');
+  });
+  await check('ручная запись получает маршрут-круги по территории (1 круг ≈ 440 м)', async () => {
+    const r = await call(`/api/workouts/${manualId}`, { initData: adminInit });
+    assert(r.status === 200, `status=${r.status}`);
+    const route = r.data.workout.route;
+    assert(Array.isArray(route) && route.length === 1 && Array.isArray(route[0]), 'ожидался один сегмент маршрута');
+    const pts = route[0];
+    assert(pts.length === 1801, `ожидалось 1801 точка (старт + 1800 с), получено ${pts.length}`);
+    for (const p of pts) {
+      assert(p.length === 3 && Number.isFinite(p[2]), 'точка маршрута должна быть [lat, lng, ts]');
+      assert(p[0] > 53.6775 && p[0] < 53.6796 && p[1] > 23.847 && p[1] < 23.8495, `точка вне территории: ${p[0]}, ${p[1]}`);
+    }
+    // 2400 м = 5 полных кругов + 200 м → последняя точка заметно отличается от первой
+    const first = pts[0];
+    const last = pts[pts.length - 1];
+    assert(Math.abs(first[0] - last[0]) + Math.abs(first[1] - last[1]) > 0.0002, 'маршрут должен заканчиваться на частичном круге');
+    // временные метки соответствуют дате записи и растут
+    assert(pts[0][2] < pts[pts.length - 1][2], 'метки времени должны возрастать');
+    assert(pts[0][2] >= Date.parse('2026-12-26T00:00:00.000Z'), 'маршрут должен начинаться в дату записи');
   });
   await check('ручная запись админа не видна обычному пользователю', async () => {
     const r = await call('/api/workouts', { initData: userInit });

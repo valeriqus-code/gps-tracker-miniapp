@@ -2,6 +2,7 @@
 import { verifyInitData, parseAdminIds } from './auth.js';
 import { handleWebhook } from './bot.js';
 import { DEFAULT_TERRITORY } from './territory.js';
+import { buildManualRoute } from './manual-route.js';
 
 const DEG = Math.PI / 180;
 
@@ -262,7 +263,7 @@ function manualRow(row) {
     calories: row.calories,
     steps_estimated: 0,
     note: row.note,
-    has_route: false,
+    has_route: !!(row.route && row.route !== '' && row.route !== '[]'),
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
@@ -287,16 +288,27 @@ function trackRow(row) {
   };
 }
 
-async function saveManualUpdate(env, userId, id, body, weightKg) {
-  const data = parseManualPayload(body, weightKg);
+async function saveManualUpdate(env, userId, id, body, profile) {
+  const data = parseManualPayload(body, profile.weight_kg);
   const startedAt = `${data.date}T00:00:00.000Z`;
   const endedAt = new Date(Date.parse(startedAt) + data.duration * 1000).toISOString();
+  const route = buildManualRoute({
+    territory: await getTerritory(env),
+    distanceM: data.distanceM,
+    durationS: data.duration,
+    steps: data.steps,
+    stepLengthM: (profile.step_length_cm || 70) / 100,
+    startMs: Date.parse(startedAt),
+  });
   await env.DB.prepare(
     `UPDATE workouts
         SET started_at = ?, ended_at = ?, manual_date = ?, duration_s = ?, steps = ?, distance_m = ?,
-            calories = ?, note = ?, updated_at = datetime('now')
+            calories = ?, note = ?, route = ?, updated_at = datetime('now')
       WHERE id = ? AND user_id = ? AND source = 'manual'`,
-  ).bind(startedAt, endedAt, data.date, data.duration, data.steps, data.distanceM, data.calories, data.note, id, userId).run();
+  ).bind(
+    startedAt, endedAt, data.date, data.duration, data.steps, data.distanceM,
+    data.calories, data.note, route ? JSON.stringify(route) : null, id, userId,
+  ).run();
   return env.DB.prepare('SELECT * FROM workouts WHERE id = ? AND user_id = ?').bind(id, userId).first();
 }
 
@@ -427,6 +439,20 @@ async function handleApi(request, env, url) {
         if (Array.isArray(parsed)) route = parsed;
       } catch { /* повреждённый маршрут игнорируем */ }
     }
+    // Старые ручные записи без сохранённого маршрута — рисуем круги на лету по текущей территории.
+    if (route.length === 0 && row.source === 'manual') {
+      try {
+        const generated = buildManualRoute({
+          territory: await getTerritory(env),
+          distanceM: row.distance_m,
+          durationS: row.duration_s,
+          steps: row.steps,
+          stepLengthM: (profile.step_length_cm || 70) / 100,
+          startMs: Date.parse(row.started_at) || Date.now(),
+        });
+        if (generated) route = generated;
+      } catch { /* маршрут не критичен для ответа */ }
+    }
     const { route: _rawRoute, ...rest } = row;
     return jsonResponse({
       workout: {
@@ -445,7 +471,7 @@ async function handleApi(request, env, url) {
     if (path === '/api/admin/manual') {
       if (method === 'GET') {
         const { results } = await env.DB.prepare(
-          `SELECT id, source, manual_date, started_at, ended_at, duration_s, steps, distance_m, calories, note, created_at, updated_at
+          `SELECT id, source, manual_date, started_at, ended_at, duration_s, steps, distance_m, calories, note, route, created_at, updated_at
              FROM workouts
             WHERE user_id = ? AND source = 'manual'
             ORDER BY manual_date DESC, created_at DESC`,
@@ -458,11 +484,22 @@ async function handleApi(request, env, url) {
         const id = 'm_' + crypto.randomUUID();
         const startedAt = `${data.date}T00:00:00.000Z`;
         const endedAt = new Date(Date.parse(startedAt) + data.duration * 1000).toISOString();
+        const route = buildManualRoute({
+          territory: await getTerritory(env),
+          distanceM: data.distanceM,
+          durationS: data.duration,
+          steps: data.steps,
+          stepLengthM: (profile.step_length_cm || 70) / 100,
+          startMs: Date.parse(startedAt),
+        });
         await env.DB.prepare(
           `INSERT INTO workouts
              (id, user_id, source, started_at, ended_at, manual_date, duration_s, steps, distance_m, calories, steps_estimated, route, note)
-           VALUES (?, ?, 'manual', ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)`,
-        ).bind(id, userId, startedAt, endedAt, data.date, data.duration, data.steps, data.distanceM, data.calories, data.note).run();
+           VALUES (?, ?, 'manual', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+        ).bind(
+          id, userId, startedAt, endedAt, data.date, data.duration, data.steps,
+          data.distanceM, data.calories, route ? JSON.stringify(route) : null, data.note,
+        ).run();
         const row = await env.DB.prepare('SELECT * FROM workouts WHERE id = ? AND user_id = ?').bind(id, userId).first();
         return jsonResponse({ entry: manualRow(row) }, 201);
       }
@@ -479,7 +516,7 @@ async function handleApi(request, env, url) {
 
       if (method === 'PUT' || method === 'PATCH') {
         const body = await readJson(request, 8 * 1024);
-        const row = await saveManualUpdate(env, userId, id, body, profile.weight_kg);
+        const row = await saveManualUpdate(env, userId, id, body, profile);
         return jsonResponse({ entry: manualRow(row) });
       }
       if (method === 'DELETE') {
@@ -498,7 +535,7 @@ async function handleApi(request, env, url) {
       if (!existing) throw new HttpError(404, 'Тренировка не найдена');
       const body = await readJson(request, 8 * 1024);
       if (existing.source === 'manual') {
-        const row = await saveManualUpdate(env, userId, id, body, profile.weight_kg);
+        const row = await saveManualUpdate(env, userId, id, body, profile);
         return jsonResponse({ entry: manualRow(row) });
       }
       const metrics = parseMetricsPayload(body);

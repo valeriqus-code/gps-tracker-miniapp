@@ -162,6 +162,18 @@ async function waitStatus(page, expected, timeout = 8000) {
   );
 }
 
+/** Ожидание состояния «не на тренировке»: «Готов к старту» или предпросмотр «Последняя тренировка». */
+async function waitIdle(page, timeout = 10000) {
+  await page.waitForFunction(
+    () => {
+      const s = document.querySelector('#status-text')?.textContent?.trim();
+      return s === 'Готов к старту' || s === 'Последняя тренировка';
+    },
+    null,
+    { timeout },
+  );
+}
+
 async function startWalkSensor(page, freqHz = 2.0, amp = 2.6) {
   await page.evaluate(({ freqHz, amp }) => {
     if (window.__walkTimer) clearInterval(window.__walkTimer);
@@ -356,14 +368,18 @@ async function main() {
     assert(num(await page.locator('.summary-hero__value').textContent()) >= 2, 'в итогах нет шагов');
     await page.screenshot({ path: join(SHOTS_DIR, '05-summary.png') });
     await page.locator('.sheet .btn', { hasText: 'Готово' }).click();
-    await waitStatus(page, 'Готов к старту');
+    await waitIdle(page);
     await sleep(500);
     const calls = await page.evaluate(() => window.__tgCalls);
     assert(calls.includes('disableClosingConfirmation'), 'подтверждение закрытия не отключено после стопа');
     const after = (await api('/api/workouts', userInit)).data.workouts.length;
     assert(after === before + 1, `тренировка не сохранилась на сервере (${before} → ${after})`);
-    assert((await page.locator('.route-line--inside').count()) === 0, 'маршрут не очистился после стопа');
-    assert(await page.locator('#route-legend').isHidden(), 'легенда маршрута не скрылась после стопа');
+    // После остановки HUD и карта показывают последнюю тренировку (а не нули)
+    assert((await page.locator('#status-text').textContent()).trim() === 'Последняя тренировка', 'ожидался предпросмотр последней тренировки');
+    assert(num(await page.locator('#hud-steps').textContent()) >= 2, 'в HUD должны остаться шаги последней тренировки');
+    assert(num(await page.locator('#hud-dist').textContent()) >= 6, 'в HUD должна остаться дистанция последней тренировки');
+    assert((await page.locator('.route-line--core').count()) >= 1, 'маршрут последней тренировки должен оставаться на карте');
+    assert(await page.locator('#route-legend').isVisible(), 'легенда маршрута должна остаться видимой');
   });
 
   console.log('\n2. Выход за границу территории');
@@ -410,7 +426,7 @@ async function main() {
     await confirmSheet.locator('.btn', { hasText: 'Завершить' }).click();
     await page.waitForFunction(() => document.querySelector('.sheet__title')?.textContent === 'Тренировка завершена', null, { timeout: 5000 });
     await page.locator('.sheet .btn', { hasText: 'Готово' }).click();
-    await waitStatus(page, 'Готов к старту');
+    await waitIdle(page);
   });
 
   console.log('\n3. История и маршрут');
@@ -519,7 +535,7 @@ async function main() {
     assert(summaryText.includes('Нет сети') || summaryText.includes('сохранена на устройстве'), 'нет сообщения об офлайн-сохранении');
     await page.screenshot({ path: join(SHOTS_DIR, '10-summary-offline.png') });
     await page.locator('.sheet .btn', { hasText: 'Готово' }).click();
-    await waitStatus(page, 'Готов к старту');
+    await waitIdle(page);
 
     await page.locator('.tabbar__btn[data-tab="history"]').click();
     await page.locator('.workout-card').first().waitFor({ timeout: 3000 });
@@ -582,7 +598,7 @@ async function main() {
     await confirmSheet.locator('.btn', { hasText: 'Завершить' }).click();
     await page.waitForFunction(() => document.querySelector('.sheet__title')?.textContent === 'Тренировка завершена', null, { timeout: 6000 });
     await page.locator('.sheet .btn', { hasText: 'Готово' }).click();
-    await waitStatus(page, 'Готов к старту');
+    await waitIdle(page);
   });
 
   await step('без датчика шаги оцениваются по дистанции и подписываются «примерно»', async () => {
@@ -612,7 +628,7 @@ async function main() {
     const text = await page.locator('.sheet').textContent();
     assert(text.includes('примерно'), 'в итогах нет пометки «примерно»');
     await page.locator('.sheet .btn', { hasText: 'Готово' }).click();
-    await waitStatus(page, 'Готов к старту');
+    await waitIdle(page);
   });
 
   await step('нет ошибок в консоли и необработанных исключений (пользователь)', async () => {
@@ -677,6 +693,9 @@ async function main() {
     assert(entry.calories === 123, `калории не сохранились: ${entry.calories}`);
     assert(entry.manual_date === todayKeyMoscow(), 'дата не совпала');
     assert(entry.source === 'manual', 'тип должен быть manual');
+    const det = await api(`/api/workouts/${createdId}`, adminInit);
+    assert(det.data.workout.has_route === true && Array.isArray(det.data.workout.route) && det.data.workout.route.length === 1, 'у записи должен быть маршрут-круги');
+    assert(det.data.workout.route[0].length === 721, `ожидалась 721 точка маршрута (720 с + старт), получено ${det.data.workout.route[0].length}`);
   });
 
   await step('редактирование ручной записи в админ-панели', async () => {
@@ -701,25 +720,63 @@ async function main() {
     const list = await api('/api/admin/manual', adminInit);
     const entry = list.data.entries.find((e) => e.id === createdId);
     assert(entry && entry.steps === 2000 && entry.distance_m === 1200 && entry.duration_s === 720 && entry.calories === 123, `изменение не сохранилось: ${JSON.stringify(entry)}`);
+    assert(entry.has_route === true, 'после правки маршрут-круги должен сохраниться');
+    assert(!/вручную|администратор/i.test(await ap.locator('#view-admin').textContent()), 'в админ-панели осталась пометка «вручную»');
   });
 
-  await step('ручная запись входит в общую статистику (с пометкой «вручную»)', async () => {
+  await step('запись показана как последняя тренировка: HUD, круги на карте и мини-карта без пометок', async () => {
+    await ap.locator('.tabbar__btn[data-tab="map"]').click();
+    await ap.waitForFunction(() => document.querySelector('#status-text')?.textContent?.trim() === 'Последняя тренировка', null, { timeout: 8000 });
+    await sleep(600);
+    assert(num(await ap.locator('#hud-steps').textContent()) === 2000, `шаги в HUD: ${await ap.locator('#hud-steps').textContent()}`);
+    assert((await ap.locator('#hud-time').textContent()).trim() === '12:00', `время в HUD: ${await ap.locator('#hud-time').textContent()}`);
+    assert(/1[,.]20\s*км/.test(await ap.locator('#hud-dist').textContent()), `дистанция в HUD: ${await ap.locator('#hud-dist').textContent()}`);
+    assert((await ap.locator('#hud-speed').textContent()).includes('6,0'), `скорость в HUD: ${await ap.locator('#hud-speed').textContent()}`);
+    assert((await ap.locator('#hud-pace').textContent()).includes('10:00'), `темп в HUD: ${await ap.locator('#hud-pace').textContent()}`);
+    assert(num(await ap.locator('#hud-kcal').textContent()) === 123, `калории в HUD: ${await ap.locator('#hud-kcal').textContent()}`);
+    assert((await ap.locator('.route-line--core').count()) >= 1, 'на карте не нарисованы круги записи');
+    assert((await ap.locator('.route-line--glow').count()) >= 1, 'нет свечения линии кругов');
+    assert(await ap.locator('#route-legend').isVisible(), 'легенда линии не показана');
+    await ap.screenshot({ path: join(SHOTS_DIR, '19-manual-preview.png') });
+
+    await ap.locator('.tabbar__btn[data-tab="history"]').click();
+    await ap.locator('.workout-card').first().waitFor({ timeout: 4000 });
+    const cardText = await ap.locator('.workout-card').first().textContent();
+    assert(/Тренировка/.test(cardText), `карточка записи: ${cardText}`);
+    const historyText = await ap.locator('#view-history').textContent();
+    assert(!/вручную|администратор|Ручная/i.test(historyText), 'в истории осталась пометка о ручной записи');
+    assert((await ap.locator('.badge-manual').count()) === 0, 'найден бейдж «вручную»');
+    await ap.locator('.workout-card').first().click();
+    await ap.locator('.sheet .detail-map.leaflet-container').waitFor({ timeout: 5000 });
+    await sleep(600);
+    assert((await ap.locator('.detail-map .route-line--core').count()) >= 1, 'на мини-карте нет кругов записи');
+    const detailText = await ap.locator('.sheet').textContent();
+    assert(!/вручную|администратор|Ручная запись/i.test(detailText), 'в карточке тренировки осталась пометка о ручной записи');
+    assert(detailText.includes('Скорость') && detailText.includes('6,0 км/ч'), 'в карточке нет скорости');
+    await ap.screenshot({ path: join(SHOTS_DIR, '20-manual-detail.png') });
+    await ap.locator('.sheet .btn', { hasText: 'Закрыть' }).click();
+    await sleep(300);
+  });
+
+  await step('запись входит в общую статистику', async () => {
     await ap.locator('.tabbar__btn[data-tab="stats"]').click();
     await ap.locator('.goal-card').waitFor({ timeout: 4000 });
     const hero = num(await ap.locator('.goal-info__hero').textContent());
     assert(hero === 2000, `в статистике за сегодня должно быть 2 000 шагов, получено ${hero}`);
     const weekTotal = num(await ap.locator('.stat-tile').first().locator('.stat-tile__value').textContent());
-    assert(weekTotal >= 2000, `недельная статистика не учитывает ручную запись: ${weekTotal}`);
+    assert(weekTotal >= 2000, `недельная статистика не учитывает запись: ${weekTotal}`);
+    const statsText = await ap.locator('#view-stats').textContent();
+    assert(!/вручную|администратор/i.test(statsText), 'в статистике осталась пометка о ручной записи');
     await ap.locator('.tabbar__btn[data-tab="admin"]').click();
     await ap.locator(`.admin-entry[data-id="${createdId}"]`).waitFor({ timeout: 5000 });
   });
 
-  await step('удаление ручной записи с подтверждением', async () => {
+  await step('удаление записи с подтверждением', async () => {
     const row = ap.locator(`.admin-entry[data-id="${createdId}"]`);
     await row.locator('[data-action="delete"]').click();
     const sheet = ap.locator('.modal-overlay .sheet');
     await sheet.waitFor({ timeout: 3000 });
-    assert((await sheet.locator('.sheet__title').textContent()) === 'Удалить ручную запись?', 'нет подтверждения удаления');
+    assert((await sheet.locator('.sheet__title').textContent()) === 'Удалить запись?', 'нет подтверждения удаления');
     await sheet.locator('.btn', { hasText: 'Удалить' }).click();
     await ap.locator('.toast', { hasText: 'Запись удалена' }).waitFor({ timeout: 4000 });
     await ap.waitForFunction((id) => !document.querySelector(`.admin-entry[data-id="${id}"]`), createdId, { timeout: 4000 });
@@ -744,7 +801,7 @@ async function main() {
     await confirmSheet.locator('.btn', { hasText: 'Завершить' }).click();
     await ap.waitForFunction(() => document.querySelector('.sheet__title')?.textContent === 'Тренировка завершена', null, { timeout: 6000 });
     await ap.locator('.sheet .btn', { hasText: 'Готово' }).click();
-    await waitStatus(ap, 'Готов к старту');
+    await waitIdle(ap);
     await sleep(400);
 
     const before = (await api('/api/workouts', adminInit)).data.workouts.find((w) => w.source === 'track');

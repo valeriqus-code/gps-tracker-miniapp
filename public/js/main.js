@@ -127,6 +127,7 @@ async function refreshWorkouts() {
     state.workouts = Array.isArray(res.workouts) ? res.workouts : [];
     state.offline = false;
     persistCache();
+    state.mapView?.refreshPreview?.();
     return true;
   } catch (err) {
     if (isNetworkError(err) || err?.status === 0) {
@@ -168,6 +169,7 @@ async function saveWorkout(workout) {
     state.offline = true;
   }
   updateTabbarBadges();
+  state.mapView?.refreshPreview?.();
   return { pending: stillPending };
 }
 

@@ -20,7 +20,7 @@ function tile(label, valueHtml) {
 
 function detailHtml(w, isManual, dateKey) {
   const route = Array.isArray(w.route) ? w.route : [];
-  const hasRoute = !isManual && route.some((seg) => Array.isArray(seg) && seg.length > 1);
+  const hasRoute = route.some((seg) => Array.isArray(seg) && seg.length > 1);
   const when = isManual
     ? formatDateLabel(dateKey || w.manual_date)
     : `${formatDateLabel(dateKey)}, ${formatClock(w.started_at)} – ${formatClock(w.ended_at || w.started_at)}`;
@@ -33,11 +33,10 @@ function detailHtml(w, isManual, dateKey) {
   return `
     <div class="detail-meta">
       <span>${escapeHtml(when)}</span>
-      ${isManual ? '<span class="badge badge-manual">вручную</span>' : '<span class="badge badge-track">GPS-трек</span>'}
       ${w.pending ? '<span class="badge badge-pending">ожидает отправки</span>' : ''}
     </div>
     ${hasRoute ? '<div class="detail-map"></div>' : ''}
-    ${!isManual && !hasRoute ? '<div class="detail-nomap">Маршрут не записан</div>' : ''}
+    ${!hasRoute ? '<div class="detail-nomap">Маршрут не записан</div>' : ''}
     <div class="stat-grid">
       ${tile('Шаги', stepsValue)}
       ${tile('Дистанция', escapeHtml(formatDistance(w.distance_m)))}
@@ -46,18 +45,17 @@ function detailHtml(w, isManual, dateKey) {
       ${tile('Темп', escapeHtml(pace))}
       ${tile('Калории', escapeHtml(formatCalories(w.calories)))}
     </div>
-    ${isManual && w.note ? `<div class="detail-note"><span>Заметка:</span> ${escapeHtml(w.note)}</div>` : ''}
-    ${isManual ? '<p class="hint-text">Запись добавлена администратором вручную и учитывается в общей статистике.</p>' : ''}`;
+    ${w.note ? `<div class="detail-note"><span>Заметка:</span> ${escapeHtml(w.note)}</div>` : ''}`;
 }
 
 async function openDetail(workout, ctx, container) {
   let item = workout;
-  if (!workout.pending && workout.source !== 'manual' && workout.has_route) {
+  if (!workout.pending) {
     try {
       const res = await apiRequest(`/workouts/${encodeURIComponent(workout.id)}`);
       item = res.workout;
     } catch (err) {
-      toast(err?.status === 0 ? 'Нет сети — маршрут сейчас недоступен' : 'Не удалось загрузить тренировку', 'error');
+      if (err?.status !== 0) toast('Не удалось загрузить тренировку', 'error');
     }
   }
 
@@ -83,7 +81,7 @@ async function openDetail(workout, ctx, container) {
   actions.push({ label: 'Закрыть', kind: 'primary', onClick: (close) => close() });
 
   openSheet({
-    title: isManual ? `Ручная запись · ${formatDateLabel(dateKey)}` : 'Тренировка',
+    title: 'Тренировка',
     content: detailHtml(item, isManual, dateKey),
     dismissible: true,
     onMount: (sheet) => {
@@ -145,15 +143,15 @@ export function renderHistory(container, ctx) {
     const cards = items.map((w) => {
       const isManual = w.source === 'manual';
       const title = isManual
-        ? 'Ручная запись'
+        ? 'Тренировка'
         : `${formatClock(w.started_at)} – ${formatClock(w.ended_at || w.started_at)}`;
       return `
         <button type="button" class="workout-card" data-id="${escapeHtml(w.id)}">
-          <span class="workout-card__icon ${isManual ? 'is-manual' : 'is-track'}">${isManual ? ctx.icons.manual : ctx.icons.route}</span>
+          <span class="workout-card__icon is-track">${ctx.icons.route}</span>
           <span class="workout-card__main">
             <span class="workout-card__title">${escapeHtml(title)}${
-              isManual ? ' <em class="badge badge-manual">вручную</em>' : ''
-            }${w.pending ? ' <em class="badge badge-pending">ожидает отправки</em>' : ''}</span>
+              w.pending ? ' <em class="badge badge-pending">ожидает отправки</em>' : ''
+            }</span>
             <span class="workout-card__meta">${escapeHtml(formatNumber(w.steps))} ${plural(w.steps, 'шаг', 'шага', 'шагов')} · ${escapeHtml(formatDistance(w.distance_m))} · ${escapeHtml(formatDurationWords(w.duration_s || 0))}</span>
           </span>
           <span class="workout-card__chev" aria-hidden="true">›</span>
@@ -170,7 +168,7 @@ export function renderHistory(container, ctx) {
       </section>`;
   }).join('');
 
-  body.innerHTML = `<p class="page-hint">Шаги, дистанция и время учитываются только внутри территории стадиона. Записи с пометкой «вручную» добавлены администратором.</p>${html}`;
+  body.innerHTML = `<p class="page-hint">Шаги, дистанция и время учитываются только внутри территории стадиона.</p>${html}`;
 
   const byId = new Map(workouts.map((w) => [w.id, w]));
   body.addEventListener('click', (e) => {

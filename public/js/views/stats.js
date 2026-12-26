@@ -169,7 +169,7 @@ export function renderStats(container, ctx) {
         </div>
         <p class="hint-text">${
           total.count > 0
-            ? `Тренировок: ${total.count}${total.manual ? ` (вручную: ${total.manual})` : ''}`
+            ? `Тренировок: ${total.count}`
             : 'За этот период записей нет'
         }</p>
       </section>

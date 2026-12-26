@@ -83,7 +83,6 @@ export function openWorkoutEditor(workout, ctx, { onSaved } = {}) {
   content.innerHTML = `
     <div class="editor-meta">
       <span>${escapeHtml(when)}</span>
-      ${isManual ? '<span class="badge badge-manual">вручную</span>' : '<span class="badge badge-track">GPS-трек</span>'}
       ${workout.pending ? '<span class="badge badge-pending">ожидает отправки</span>' : ''}
     </div>
     <form id="workout-editor-form" class="form" novalidate>

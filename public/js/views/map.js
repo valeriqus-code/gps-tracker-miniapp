@@ -6,6 +6,8 @@ import {
 import { requestMotionPermission } from '../steps.js';
 import { polygonMean } from '../geo.js';
 import { buildRouteRuns, ROUTE_CLASS_COLORS, ROUTE_GLOW_COLOR, ROUTE_CLASS_LABELS } from '../route-pace.js';
+import { avgSpeedKmh, avgPaceSecPerKm } from '../calc.js';
+import { apiRequest } from '../api.js';
 
 // Запасной центр, если территория ещё не загружена (центр полигона по умолчанию).
 const DEFAULT_CENTER = [53.67858225, 23.8481875];
@@ -305,8 +307,8 @@ export function initMapView(container, ctx) {
     for (let i = 0; i < segments.length; i++) {
       const seg = segments[i];
       let state = insideSegState[i];
-      if (!state) state = insideSegState[i] = { count: -1, layers: [] };
-      if (state.count === seg.length) continue;
+      if (!state) state = insideSegState[i] = { seg: null, count: -1, layers: [] };
+      if (state.seg === seg && state.count === seg.length) continue;
 
       removeInsideState(state);
       state.layers = [];
@@ -321,6 +323,7 @@ export function initMapView(container, ctx) {
           L.polyline(run.pts, { ...ROUTE_CORE_STYLE, color: ROUTE_CLASS_COLORS[run.cls] }).addTo(map),
         );
       }
+      state.seg = seg;
       state.count = seg.length;
     }
     while (insideSegState.length > segments.length) {
@@ -328,15 +331,82 @@ export function initMapView(container, ctx) {
     }
   }
 
-  function updateRouteLegend() {
-    const hasInside = tracker.routeSegments.some((seg) => Array.isArray(seg) && seg.length >= 2);
-    refs.routeLegend.hidden = !hasInside;
+  // Когда тренировка не идёт, на карте показываем маршрут последней тренировки (включая круги ручных записей).
+  function routeView() {
+    if (!tracker.started && preview) {
+      const segs = Array.isArray(preview.route)
+        ? preview.route.filter((s) => Array.isArray(s) && s.length > 0)
+        : [];
+      return { inside: segs, outside: [], hasInside: segs.some((s) => s.length >= 2) };
+    }
+    return {
+      inside: tracker.routeSegments,
+      outside: tracker.outsideSegments,
+      hasInside: tracker.routeSegments.some((seg) => Array.isArray(seg) && seg.length >= 2),
+    };
   }
 
   function syncRoute() {
-    syncInsideSegments(tracker.routeSegments);
-    syncOutsideSegments(tracker.outsideSegments);
-    updateRouteLegend();
+    const view = routeView();
+    syncInsideSegments(view.inside);
+    syncOutsideSegments(view.outside);
+    refs.routeLegend.hidden = !view.hasInside;
+  }
+
+  // ------------------------------------------------------------------ предпросмотр последней тренировки
+
+  let preview = null; // { id, stamp, workout, route }
+  let previewToken = 0;
+
+  function workoutRecency(w) {
+    if (w.source === 'manual' && w.manual_date) return Date.parse(`${w.manual_date}T12:00:00`) || 0;
+    const t = Date.parse(w.started_at);
+    return Number.isFinite(t) ? t : 0;
+  }
+
+  async function refreshPreview() {
+    const token = ++previewToken;
+    if (tracker.started) {
+      if (preview) {
+        preview = null;
+        updateHud();
+        syncRoute();
+      }
+      return;
+    }
+    const list = ctx.getWorkouts().slice().sort((a, b) => workoutRecency(b) - workoutRecency(a));
+    const latest = list[0];
+    if (!latest) {
+      if (preview) {
+        preview = null;
+        updateHud();
+        syncRoute();
+      }
+      return;
+    }
+    const stamp = [
+      latest.updated_at || latest.created_at || '',
+      latest.steps, latest.distance_m, latest.duration_s, latest.calories,
+      latest.manual_date || '', latest.has_route ? 1 : 0,
+    ].join(':');
+    if (!preview || preview.id !== latest.id || preview.stamp !== stamp) {
+      let workout = latest;
+      let route = Array.isArray(latest.route) ? latest.route : null;
+      if (!route && !latest.pending && (latest.has_route || latest.source === 'manual')) {
+        try {
+          const res = await apiRequest(`/workouts/${encodeURIComponent(latest.id)}`);
+          if (token !== previewToken) return;
+          workout = res.workout || latest;
+          route = Array.isArray(workout.route) ? workout.route : [];
+        } catch {
+          route = null;
+        }
+      }
+      if (token !== previewToken) return;
+      preview = { id: latest.id, stamp, workout, route };
+    }
+    updateHud();
+    syncRoute();
   }
 
   // ------------------------------------------------------------------ маркер позиции
@@ -449,19 +519,48 @@ export function initMapView(container, ctx) {
 
   function updateHud() {
     const t = tracker;
-    refs.steps.textContent = formatNumber(t.steps);
-    refs.time.textContent = formatDuration(t.elapsedMs / 1000);
-    refs.dist.textContent = formatDistance(t.distanceM);
-    refs.speed.textContent = formatSpeed(t.isActive ? t.currentSpeedKmh : 0);
-    refs.pace.textContent = formatPace(t.paceSecPerKm);
-    refs.kcal.textContent = formatCalories(t.calories);
+    const idle = t.status === 'idle';
+    const pv = idle && preview ? preview.workout : null;
 
-    const estimated = t.started && t.stepsEstimated;
+    // До старта (или после остановки) HUD показывает последнюю тренировку, если она есть.
+    let stepsValue;
+    let timeMs;
+    let distanceM;
+    let speedKmhValue;
+    let paceSec;
+    let caloriesValue;
+    if (pv) {
+      const durS = Math.max(0, Number(pv.duration_s) || 0);
+      stepsValue = Number(pv.steps) || 0;
+      timeMs = durS * 1000;
+      distanceM = Number(pv.distance_m) || 0;
+      speedKmhValue = avgSpeedKmh(distanceM, durS);
+      paceSec = avgPaceSecPerKm(distanceM, durS);
+      caloriesValue = Number(pv.calories) || 0;
+    } else {
+      stepsValue = t.steps;
+      timeMs = t.elapsedMs;
+      distanceM = t.distanceM;
+      speedKmhValue = t.isActive ? t.currentSpeedKmh : 0;
+      paceSec = t.paceSecPerKm;
+      caloriesValue = t.calories;
+    }
+
+    refs.steps.textContent = formatNumber(Math.round(stepsValue));
+    refs.time.textContent = formatDuration(timeMs / 1000);
+    refs.dist.textContent = formatDistance(distanceM);
+    refs.speed.textContent = formatSpeed(speedKmhValue);
+    refs.pace.textContent = formatPace(paceSec);
+    refs.kcal.textContent = formatCalories(caloriesValue);
+
+    const estimated = !pv && t.started && t.stepsEstimated;
     refs.estBadge.hidden = !estimated;
 
     const status = t.status;
     const runningWeak = status === 'running' && t.gpsState === 'weak';
-    refs.statusText.textContent = runningWeak ? 'Слабый сигнал GPS' : STATUS_TEXT[status];
+    let statusLabel = STATUS_TEXT[status];
+    if (pv) statusLabel = 'Последняя тренировка';
+    refs.statusText.textContent = runningWeak ? 'Слабый сигнал GPS' : statusLabel;
     refs.statusChip.dataset.status = status;
     refs.zoneBanner.hidden = status !== 'outside';
     refs.gpsBadge.textContent = gpsBadgeText();
@@ -588,7 +687,10 @@ export function initMapView(container, ctx) {
   tracker.on('tick', updateHud);
   tracker.on('state', () => {
     if (tracker.status === 'searching') lastGeoError = '';
+    if (tracker.status === 'idle') refreshPreview();
+    else if (preview) preview = null;
     updateHud();
+    syncRoute();
   });
   tracker.on('update', () => {
     updateHud();
@@ -625,15 +727,18 @@ export function initMapView(container, ctx) {
   updateHud();
   syncRoute();
   fitTerritory(false);
+  refreshPreview();
 
   return {
     setTerritory,
+    refreshPreview,
     invalidate: () => {
       map.invalidateSize();
       if (pendingFit) {
         pendingFit = false;
         if (!tracker.started) fitTerritory(false);
       }
+      refreshPreview();
     },
     refreshInsets: () => {
       if (!tracker.started) fitTerritory(true);

@@ -48,7 +48,7 @@ export function renderAdmin(container, ctx) {
     </header>
     <div class="page-body">
       <div class="segmented" id="admin-tabs" role="tablist" aria-label="Раздел админ-панели">
-        <button type="button" role="tab" class="segmented__btn is-active" data-admin-tab="manual" aria-selected="true">Ручные записи</button>
+        <button type="button" role="tab" class="segmented__btn is-active" data-admin-tab="manual" aria-selected="true">Записи</button>
         <button type="button" role="tab" class="segmented__btn" data-admin-tab="territory" aria-selected="false">Территория</button>
       </div>
       <div id="admin-body"></div>
@@ -79,7 +79,7 @@ export function renderAdmin(container, ctx) {
     bodyEl.innerHTML = `
       <section class="card admin-section">
         <h2 class="card-title">Добавить / изменить запись</h2>
-        <p class="hint-text">Ручные записи добавляются только для вашего аккаунта, входят в общую статистику и помечаются «вручную».</p>
+        <p class="hint-text">Записи добавляются только для вашего аккаунта и входят в общую статистику.</p>
         <form id="manual-form" class="form" novalidate>
           <div class="field">
             <label for="mf-date">Дата</label>
@@ -135,7 +135,7 @@ export function renderAdmin(container, ctx) {
         </form>
       </section>
       <section class="section">
-        <h2 class="section-title">Мои ручные записи</h2>
+        <h2 class="section-title">Мои записи</h2>
         <div id="manual-list"><div class="loading-inline">Загрузка…</div></div>
       </section>`;
 
@@ -249,7 +249,7 @@ export function renderAdmin(container, ctx) {
       return `
       <div class="admin-entry" data-id="${escapeHtml(entry.id)}">
         <div class="admin-entry__main">
-          <div class="admin-entry__title">${escapeHtml(formatDateLabel(entry.manual_date))} <span class="badge badge-manual">вручную</span></div>
+          <div class="admin-entry__title">${escapeHtml(formatDateLabel(entry.manual_date))}</div>
           <div class="admin-entry__meta">${escapeHtml(meta)}</div>
           ${entry.note ? `<div class="admin-entry__note">${escapeHtml(entry.note)}</div>` : ''}
         </div>
@@ -268,7 +268,7 @@ export function renderAdmin(container, ctx) {
         state.entries = Array.isArray(res.entries) ? res.entries : [];
         if (!listEl.isConnected) return;
         if (state.entries.length === 0) {
-          listEl.innerHTML = '<div class="empty-inline">Ручных записей пока нет</div>';
+          listEl.innerHTML = '<div class="empty-inline">Записей пока нет</div>';
           return;
         }
         listEl.innerHTML = state.entries.map(entryHtml).join('');
@@ -295,7 +295,7 @@ export function renderAdmin(container, ctx) {
       }
       if (btn.dataset.action === 'delete') {
         const ok = await confirmDialog({
-          title: 'Удалить ручную запись?',
+          title: 'Удалить запись?',
           message: `Запись за ${formatDateLabel(entry.manual_date)} (${formatNumber(entry.steps)} шагов) будет удалена безвозвратно.`,
           confirmLabel: 'Удалить',
           cancelLabel: 'Отмена',
