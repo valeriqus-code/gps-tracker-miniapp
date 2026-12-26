@@ -3,10 +3,11 @@
 import { apiRequest } from '../api.js';
 import {
   escapeHtml, formatNumber, formatDistance, formatDurationWords, formatDateLabel,
-  toast, confirmDialog, haptic, ICONS,
+  formatSpeed, toast, confirmDialog, haptic, ICONS,
 } from '../ui.js';
 import { polygonAreaM2 } from '../geo.js';
-import { localDateKey } from '../calc.js';
+import { localDateKey, avgSpeedKmh } from '../calc.js';
+import { MetricsForm } from '../metrics-form.js';
 
 const TILE_SATELLITE =
   'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
@@ -84,20 +85,45 @@ export function renderAdmin(container, ctx) {
             <label for="mf-date">Дата</label>
             <div class="input-wrap"><input id="mf-date" type="date" required value="${todayKey}"></div>
           </div>
-          <div class="field-row">
-            <div class="field">
-              <label for="mf-steps">Шаги</label>
-              <div class="input-wrap"><input id="mf-steps" type="number" inputmode="numeric" min="0" step="1" placeholder="0"></div>
+          <div class="metrics-editor">
+            <div class="field-row field-row--2">
+              <div class="field">
+                <label for="mf-steps">Шаги</label>
+                <div class="input-wrap"><input id="mf-steps" data-metric="steps" type="text" inputmode="numeric" autocomplete="off" placeholder="0"></div>
+              </div>
+              <div class="field">
+                <label for="mf-dist">Дистанция</label>
+                <div class="input-wrap"><input id="mf-dist" data-metric="distKm" type="text" inputmode="decimal" autocomplete="off" placeholder="0"><span class="unit">км</span></div>
+              </div>
             </div>
-            <div class="field">
-              <label for="mf-dist">Дистанция</label>
-              <div class="input-wrap"><input id="mf-dist" type="number" inputmode="decimal" min="0" step="0.01" placeholder="0"><span class="unit">км</span></div>
+            <div class="field-row field-row--2">
+              <div class="field">
+                <label for="mf-time">Время</label>
+                <div class="input-wrap"><input id="mf-time" data-metric="timeMin" type="text" inputmode="decimal" autocomplete="off" placeholder="0"><span class="unit">мин</span></div>
+                <div class="field__hint" data-metric-hint="time"></div>
+              </div>
+              <div class="field">
+                <label for="mf-speed">Скорость</label>
+                <div class="input-wrap"><input id="mf-speed" data-metric="speed" type="text" inputmode="decimal" autocomplete="off" placeholder="0"><span class="unit">км/ч</span></div>
+              </div>
             </div>
-            <div class="field">
-              <label for="mf-time">Время</label>
-              <div class="input-wrap"><input id="mf-time" type="number" inputmode="decimal" min="0" step="0.5" placeholder="0"><span class="unit">мин</span></div>
+            <div class="field-row field-row--2">
+              <div class="field">
+                <label for="mf-pace-min">Темп</label>
+                <div class="input-wrap input-wrap--split">
+                  <input id="mf-pace-min" data-metric="paceMin" type="text" inputmode="numeric" autocomplete="off" placeholder="0" aria-label="Минуты на километр">
+                  <span class="pace-sep">:</span>
+                  <input id="mf-pace-sec" data-metric="paceSec" type="text" inputmode="numeric" autocomplete="off" placeholder="00" aria-label="Секунды на километр">
+                  <span class="unit">/км</span>
+                </div>
+              </div>
+              <div class="field">
+                <label for="mf-kcal">Калории</label>
+                <div class="input-wrap"><input id="mf-kcal" data-metric="kcal" type="text" inputmode="numeric" autocomplete="off" placeholder="авто"><span class="unit">ккал</span></div>
+              </div>
             </div>
           </div>
+          <p class="editor-hint">Дистанция, время, скорость и темп связаны и пересчитываются автоматически. Калории считаются сами, пока вы не введёте своё значение.</p>
           <div class="field">
             <label for="mf-note">Заметка <span class="field__optional">(необязательно)</span></label>
             <div class="input-wrap"><input id="mf-note" type="text" maxlength="200" placeholder="Например, разминка"></div>
@@ -115,18 +141,17 @@ export function renderAdmin(container, ctx) {
 
     const form = bodyEl.querySelector('#manual-form');
     const dateInput = bodyEl.querySelector('#mf-date');
-    const stepsInput = bodyEl.querySelector('#mf-steps');
-    const distInput = bodyEl.querySelector('#mf-dist');
-    const timeInput = bodyEl.querySelector('#mf-time');
     const noteInput = bodyEl.querySelector('#mf-note');
     const submitBtn = bodyEl.querySelector('#mf-submit');
     const cancelBtn = bodyEl.querySelector('#mf-cancel');
     const listEl = bodyEl.querySelector('#manual-list');
+    const metrics = new MetricsForm(form, { weightKg: Number(ctx.getUser()?.weight_kg) || 70 });
 
     const resetForm = () => {
       state.editing = null;
       form.reset();
       dateInput.value = localDateKey(new Date());
+      metrics.setValues({ steps: 0, distance_m: 0, duration_s: 0, calories: null, caloriesLocked: false });
       submitBtn.textContent = 'Добавить запись';
       cancelBtn.hidden = true;
     };
@@ -134,9 +159,13 @@ export function renderAdmin(container, ctx) {
     const fillForm = (entry) => {
       state.editing = entry;
       dateInput.value = entry.manual_date;
-      stepsInput.value = entry.steps ? String(entry.steps) : '';
-      distInput.value = entry.distance_m ? String(Math.round((entry.distance_m / 1000) * 100) / 100) : '';
-      timeInput.value = entry.duration_s ? String(Math.round((entry.duration_s / 60) * 10) / 10) : '';
+      metrics.setValues({
+        steps: entry.steps,
+        distance_m: entry.distance_m,
+        duration_s: entry.duration_s,
+        calories: entry.calories,
+        caloriesLocked: true,
+      });
       noteInput.value = entry.note || '';
       submitBtn.textContent = 'Сохранить изменения';
       cancelBtn.hidden = false;
@@ -152,39 +181,39 @@ export function renderAdmin(container, ctx) {
         toast('Укажите корректную дату', 'warn');
         return;
       }
-      const stepsRaw = stepsInput.value.trim();
-      const distRaw = distInput.value.trim().replace(',', '.');
-      const timeRaw = timeInput.value.trim().replace(',', '.');
+      const values = metrics.getValues();
 
-      const steps = stepsRaw === '' ? 0 : Number(stepsRaw);
-      const distKm = distRaw === '' ? 0 : Number(distRaw);
-      const timeMin = timeRaw === '' ? 0 : Number(timeRaw);
-
-      if (!Number.isInteger(steps) || steps < 0 || steps > 500000) {
+      if (!Number.isInteger(values.steps) || values.steps < 0 || values.steps > 500000) {
         toast('Шаги: целое число от 0 до 500 000', 'warn');
-        stepsInput.focus();
+        form.querySelector('[data-metric="steps"]')?.focus();
         return;
       }
-      if (!Number.isFinite(distKm) || distKm < 0 || distKm > 1000) {
+      if (!(values.distance_m >= 0 && values.distance_m <= 1000000)) {
         toast('Дистанция: от 0 до 1000 км', 'warn');
-        distInput.focus();
+        form.querySelector('[data-metric="distKm"]')?.focus();
         return;
       }
-      if (!Number.isFinite(timeMin) || timeMin < 0 || timeMin > 2880) {
-        toast('Время: от 0 до 2880 минут', 'warn');
-        timeInput.focus();
+      if (!(values.duration_s >= 0 && values.duration_s <= 172800)) {
+        toast('Время: от 0 до 48 часов', 'warn');
+        form.querySelector('[data-metric="timeMin"]')?.focus();
         return;
       }
-      if (steps === 0 && distKm === 0 && timeMin === 0) {
+      if (values.steps === 0 && values.distance_m === 0 && values.duration_s === 0) {
         toast('Заполните хотя бы одно поле: шаги, дистанцию или время', 'warn');
+        return;
+      }
+      if (values.calories !== null && !(values.calories >= 0 && values.calories <= 100000)) {
+        toast('Калории: число от 0 до 100 000', 'warn');
+        form.querySelector('[data-metric="kcal"]')?.focus();
         return;
       }
 
       const payload = {
         date,
-        steps,
-        distance_m: Math.round(distKm * 1000 * 10) / 10,
-        duration_s: Math.round(timeMin * 60),
+        steps: values.steps,
+        distance_m: values.distance_m,
+        duration_s: values.duration_s,
+        calories: values.calories,
         note: noteInput.value.trim() || null,
       };
 
@@ -208,11 +237,20 @@ export function renderAdmin(container, ctx) {
       }
     });
 
-    const entryHtml = (entry) => `
+    const entryHtml = (entry) => {
+      const speed = avgSpeedKmh(entry.distance_m, entry.duration_s);
+      const meta = [
+        `${formatNumber(entry.steps)} шагов`,
+        formatDistance(entry.distance_m),
+        formatDurationWords(entry.duration_s),
+        speed > 0 ? formatSpeed(speed) : null,
+        `${formatNumber(entry.calories)} ккал`,
+      ].filter(Boolean).join(' · ');
+      return `
       <div class="admin-entry" data-id="${escapeHtml(entry.id)}">
         <div class="admin-entry__main">
           <div class="admin-entry__title">${escapeHtml(formatDateLabel(entry.manual_date))} <span class="badge badge-manual">вручную</span></div>
-          <div class="admin-entry__meta">${escapeHtml(formatNumber(entry.steps))} шагов · ${escapeHtml(formatDistance(entry.distance_m))} · ${escapeHtml(formatDurationWords(entry.duration_s))} · ${escapeHtml(formatNumber(entry.calories))} ккал</div>
+          <div class="admin-entry__meta">${escapeHtml(meta)}</div>
           ${entry.note ? `<div class="admin-entry__note">${escapeHtml(entry.note)}</div>` : ''}
         </div>
         <div class="admin-entry__actions">
@@ -220,6 +258,7 @@ export function renderAdmin(container, ctx) {
           <button type="button" class="icon-btn icon-btn--danger" data-action="delete" aria-label="Удалить запись" title="Удалить">${ICONS.trash}</button>
         </div>
       </div>`;
+    };
 
     const loadManualList = async () => {
       if (!listEl.isConnected) return;

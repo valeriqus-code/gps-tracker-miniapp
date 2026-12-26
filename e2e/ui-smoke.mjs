@@ -49,6 +49,7 @@ function stubTelegramScript(initData) {
   return `(() => {
     const listeners = {};
     const calls = [];
+    let fullscreen = false;
     window.__tgCalls = calls;
     const webApp = {
       initData: ${JSON.stringify(initData)},
@@ -60,12 +61,26 @@ function stubTelegramScript(initData) {
       ready() {},
       expand() {},
       close() {},
+      get isFullscreen() { return fullscreen; },
       isVersionAtLeast(v) { return Number(String(v).split('.')[0]) <= 8; },
       disableVerticalSwipes() { calls.push('disableVerticalSwipes'); },
       enableClosingConfirmation() { calls.push('enableClosingConfirmation'); },
       disableClosingConfirmation() { calls.push('disableClosingConfirmation'); },
-      requestFullscreen() { calls.push('requestFullscreen'); },
-      exitFullscreen() {},
+      requestFullscreen() {
+        calls.push('requestFullscreen');
+        if (!fullscreen) {
+          fullscreen = true;
+          for (const cb of listeners.fullscreenChanged || []) {
+            try { cb(); } catch (e) {}
+          }
+        }
+      },
+      exitFullscreen() {
+        fullscreen = false;
+        for (const cb of listeners.fullscreenChanged || []) {
+          try { cb(); } catch (e) {}
+        }
+      },
       setHeaderColor() {},
       setBackgroundColor() {},
       onEvent(name, cb) { (listeners[name] = listeners[name] || []).push(cb); },
@@ -116,7 +131,7 @@ async function openApp(browser, { name, initData, geolocation }) {
 
   const page = await context.newPage();
   const errors = [];
-  page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+  page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}\n${(err.stack || '').split('\n').slice(1, 5).join('\n')}`));
   page.on('console', (msg) => {
     if (msg.type() !== 'error') return;
     const text = msg.text();
@@ -239,6 +254,18 @@ async function main() {
     }
     assert((await page.locator('#hud-time').textContent()) === '00:00', 'таймер должен быть 00:00');
     await page.screenshot({ path: join(SHOTS_DIR, '01-map-idle.png') });
+  });
+
+  await step('в полноэкранном режиме HUD и заголовки опущены ниже кнопок Telegram', async () => {
+    assert(await page.evaluate(() => document.documentElement.classList.contains('tg-fullscreen')), 'не включён класс tg-fullscreen');
+    const hudBox = await page.locator('#hud').boundingBox();
+    assert(hudBox.y >= 64, `HUD слишком близко к верхнему краю: ${hudBox.y}px (ожидалось ≥ 64px)`);
+    await page.locator('.tabbar__btn[data-tab="history"]').click();
+    await page.locator('#view-history .page-header h1').waitFor({ timeout: 3000 });
+    const titleBox = await page.locator('#view-history .page-header h1').boundingBox();
+    assert(titleBox.y >= 60, `заголовок вкладки не опущен под кнопки Telegram: ${titleBox.y}px`);
+    await page.locator('.tabbar__btn[data-tab="map"]').click();
+    await sleep(300);
   });
 
   await step('переключение слоя карты (спутник ↔ схема)', async () => {
@@ -613,13 +640,29 @@ async function main() {
   const manualNote = `UI тест ${runId}`;
   let createdId = null;
 
-  await step('добавление ручной записи через форму', async () => {
+  await step('добавление ручной записи через форму: связанные дистанция, время, скорость, темп, калории', async () => {
     await ap.locator('.tabbar__btn[data-tab="admin"]').click();
     await ap.locator('#manual-form').waitFor({ timeout: 4000 });
     await ap.locator('#mf-date').fill(todayKeyMoscow());
     await ap.locator('#mf-steps').fill('1234');
     await ap.locator('#mf-dist').fill('0.9');
     await ap.locator('#mf-time').fill('12');
+    // 0.9 км за 12 мин → 4.5 км/ч, темп 13:20, калории считаются сами (≈49)
+    assert((await ap.locator('#mf-speed').inputValue()) === '4.5', `скорость не рассчиталась: ${await ap.locator('#mf-speed').inputValue()}`);
+    assert((await ap.locator('#mf-pace-min').inputValue()) === '13' && (await ap.locator('#mf-pace-sec').inputValue()) === '20', 'темп не рассчитался из дистанции и времени');
+    assert((await ap.locator('#mf-kcal').inputValue()) === '49', `авто-калории: ${await ap.locator('#mf-kcal').inputValue()}`);
+    // ручные калории фиксируются и не перезаписываются
+    await ap.locator('#mf-kcal').fill('123');
+    // скорость 6 км/ч при 12 мин → дистанция 1.2 км, темп 10:00
+    await ap.locator('#mf-speed').fill('6');
+    assert((await ap.locator('#mf-dist').inputValue()) === '1.2', `дистанция от скорости: ${await ap.locator('#mf-dist').inputValue()}`);
+    assert((await ap.locator('#mf-pace-min').inputValue()) === '10' && (await ap.locator('#mf-pace-sec').inputValue()) === '0', 'темп от скорости не пересчитался');
+    assert((await ap.locator('#mf-kcal').inputValue()) === '123', 'ручные калории перезаписались');
+    // темп 5:30 /км → скорость 10.91 км/ч, дистанция за 12 мин ≈ 2.182 км
+    await ap.locator('#mf-pace-min').fill('5');
+    await ap.locator('#mf-pace-sec').fill('30');
+    assert((await ap.locator('#mf-speed').inputValue()) === '10.91', `скорость от темпа: ${await ap.locator('#mf-speed').inputValue()}`);
+    assert((await ap.locator('#mf-dist').inputValue()) === '2.182', `дистанция от темпа: ${await ap.locator('#mf-dist').inputValue()}`);
     await ap.locator('#mf-note').fill(manualNote);
     await ap.locator('#mf-submit').click();
     await ap.locator('.toast', { hasText: 'Запись добавлена' }).waitFor({ timeout: 4000 });
@@ -630,17 +673,24 @@ async function main() {
     const entry = list.data.entries.find((e) => e.note === manualNote);
     assert(entry, 'запись не найдена на сервере');
     createdId = entry.id;
-    assert(entry.steps === 1234 && entry.distance_m === 900 && entry.duration_s === 720, `поля не совпали: ${JSON.stringify(entry)}`);
+    assert(entry.steps === 1234 && entry.distance_m === 2182 && entry.duration_s === 720, `поля не совпали: ${JSON.stringify(entry)}`);
+    assert(entry.calories === 123, `калории не сохранились: ${entry.calories}`);
     assert(entry.manual_date === todayKeyMoscow(), 'дата не совпала');
     assert(entry.source === 'manual', 'тип должен быть manual');
   });
 
-  await step('редактирование ручной записи', async () => {
+  await step('редактирование ручной записи в админ-панели', async () => {
     const row = ap.locator('.admin-entry', { hasText: manualNote });
     await row.locator('[data-action="edit"]').click();
     assert((await ap.locator('#mf-steps').inputValue()) === '1234', 'форма не заполнилась для редактирования');
+    assert((await ap.locator('#mf-speed').inputValue()) === '10.91', `скорость не подставилась: ${await ap.locator('#mf-speed').inputValue()}`);
+    assert((await ap.locator('#mf-pace-min').inputValue()) === '5' && (await ap.locator('#mf-pace-sec').inputValue()) === '30', 'темп не подставился');
+    assert((await ap.locator('#mf-kcal').inputValue()) === '123', 'калории не подставились');
     assert((await ap.locator('#mf-submit').textContent()) === 'Сохранить изменения', 'кнопка не переключилась в режим правки');
     await ap.locator('#mf-steps').fill('2000');
+    // вернём скорость 6 км/ч → дистанция 1.2 км
+    await ap.locator('#mf-speed').fill('6');
+    assert((await ap.locator('#mf-dist').inputValue()) === '1.2', `дистанция при правке: ${await ap.locator('#mf-dist').inputValue()}`);
     await ap.locator('#mf-submit').click();
     await ap.locator('.toast', { hasText: 'Запись обновлена' }).waitFor({ timeout: 4000 });
     await ap.waitForFunction(
@@ -650,7 +700,7 @@ async function main() {
     );
     const list = await api('/api/admin/manual', adminInit);
     const entry = list.data.entries.find((e) => e.id === createdId);
-    assert(entry && entry.steps === 2000, `изменение не сохранилось: ${JSON.stringify(entry)}`);
+    assert(entry && entry.steps === 2000 && entry.distance_m === 1200 && entry.duration_s === 720 && entry.calories === 123, `изменение не сохранилось: ${JSON.stringify(entry)}`);
   });
 
   await step('ручная запись входит в общую статистику (с пометкой «вручную»)', async () => {
@@ -677,8 +727,82 @@ async function main() {
     assert(!list.data.entries.some((e) => e.id === createdId), 'запись не удалена на сервере');
   });
 
-  console.log('\n8. Админ-панель: редактор территории');
+  console.log('\n8. Админ-панель: визуальный редактор метрик тренировки из истории');
+  await step('админ редактирует трековую тренировку: шаги, дистанция, время, скорость, темп, калории', async () => {
+    await ap.locator('.tabbar__btn[data-tab="map"]').click();
+    await sleep(300);
+    await confirmStart(ap);
+    await waitStatus(ap, 'Идёт запись');
+    const positions = [];
+    for (let i = 1; i <= 5; i++) {
+      positions.push({ lat: SITE_CENTER.lat + i * 0.000011, lng: SITE_CENTER.lng + i * 0.000008 });
+    }
+    await walkGeo(adminApp.context, positions, 300);
+    await sleep(400);
+    await ap.locator('#btn-stop').click();
+    const confirmSheet = ap.locator('.modal-overlay .sheet');
+    await confirmSheet.locator('.btn', { hasText: 'Завершить' }).click();
+    await ap.waitForFunction(() => document.querySelector('.sheet__title')?.textContent === 'Тренировка завершена', null, { timeout: 6000 });
+    await ap.locator('.sheet .btn', { hasText: 'Готово' }).click();
+    await waitStatus(ap, 'Готов к старту');
+    await sleep(400);
+
+    const before = (await api('/api/workouts', adminInit)).data.workouts.find((w) => w.source === 'track');
+    assert(before, 'трековая тренировка админа не найдена на сервере');
+    assert(before.has_route === true, 'у тренировки должен быть маршрут');
+
+    await ap.locator('.tabbar__btn[data-tab="history"]').click();
+    await ap.locator('.workout-card').first().waitFor({ timeout: 4000 });
+    await ap.locator('.workout-card').first().click();
+    const detail = ap.locator('.modal-overlay .sheet');
+    await detail.waitFor({ timeout: 4000 });
+    assert((await detail.locator('.btn', { hasText: 'Редактировать' }).count()) === 1, 'у админа нет кнопки «Редактировать» в карточке');
+    await detail.locator('.btn', { hasText: 'Редактировать' }).click();
+    await ap.waitForFunction(
+      () => [...document.querySelectorAll('.sheet__title')].some((el) => el.textContent === 'Редактировать тренировку'),
+      null,
+      { timeout: 4000 },
+    );
+    await sleep(300);
+
+    await ap.locator('#we-steps').fill('555');
+    await ap.locator('#we-time').fill('10');
+    await ap.locator('#we-dist').fill('1');
+    // 1 км за 10 мин → 6 км/ч, темп 10:00
+    assert((await ap.locator('#we-speed').inputValue()) === '6', `скорость не рассчиталась: ${await ap.locator('#we-speed').inputValue()}`);
+    assert((await ap.locator('#we-pace-min').inputValue()) === '10' && (await ap.locator('#we-pace-sec').inputValue()) === '0', 'темп не рассчитался');
+    // скорость 12 км/ч при 10 мин → дистанция 2 км, темп 5:00
+    await ap.locator('#we-speed').fill('12');
+    assert((await ap.locator('#we-dist').inputValue()) === '2', `дистанция от скорости: ${await ap.locator('#we-dist').inputValue()}`);
+    assert((await ap.locator('#we-pace-min').inputValue()) === '5' && (await ap.locator('#we-pace-sec').inputValue()) === '0', 'темп от скорости не пересчитался');
+    // темп 6:00 /км → скорость 10 км/ч, дистанция за 10 мин ≈ 1.667 км
+    await ap.locator('#we-pace-min').fill('6');
+    await ap.locator('#we-pace-sec').fill('0');
+    assert((await ap.locator('#we-speed').inputValue()) === '10', `скорость от темпа: ${await ap.locator('#we-speed').inputValue()}`);
+    assert((await ap.locator('#we-dist').inputValue()) === '1.667', `дистанция от темпа: ${await ap.locator('#we-dist').inputValue()}`);
+    await ap.locator('#we-kcal').fill('123');
+    await ap.screenshot({ path: join(SHOTS_DIR, '18-admin-editor.png') });
+
+    await ap.locator('.modal-overlay:has(#workout-editor-form) .sheet__actions .btn', { hasText: 'Сохранить' }).click();
+    await ap.locator('.toast', { hasText: 'Тренировка обновлена' }).waitFor({ timeout: 5000 });
+    await sleep(600);
+
+    const det = await api(`/api/workouts/${before.id}`, adminInit);
+    const w = det.data.workout;
+    assert(w.steps === 555 && w.duration_s === 600 && w.distance_m === 1667 && w.calories === 123, `метрики не сохранились: ${JSON.stringify({ steps: w.steps, duration: w.duration_s, dist: w.distance_m, kcal: w.calories })}`);
+    assert(Array.isArray(w.route) && w.route.length >= 1, 'маршрут потерялся после редактирования');
+    assert(w.source === 'track', 'тип тренировки изменился');
+    await ap.waitForFunction(
+      () => (document.querySelector('.workout-card')?.textContent || '').replace(/\s+/g, ' ').includes('555'),
+      null,
+      { timeout: 4000 },
+    );
+  });
+
+  console.log('\n9. Админ-панель: редактор территории');
   await step('карта территории: 4 вершины и список точек', async () => {
+    await ap.locator('.tabbar__btn[data-tab="admin"]').click();
+    await ap.locator('#admin-tabs').waitFor({ timeout: 4000 });
     await ap.locator('#admin-tabs [data-admin-tab="territory"]').click();
     await ap.locator('#admin-map.leaflet-container').waitFor({ timeout: 5000 });
     await sleep(700);

@@ -2,10 +2,11 @@
 import { apiRequest } from '../api.js';
 import {
   escapeHtml, formatNumber, formatDurationWords, formatDistance, formatCalories, formatClock,
-  formatDateLabel, formatPace, openSheet, toast, plural,
+  formatDateLabel, formatPace, formatSpeed, openSheet, toast, plural,
 } from '../ui.js';
-import { workoutDateKey } from '../calc.js';
+import { workoutDateKey, avgSpeedKmh, avgPaceSecPerKm } from '../calc.js';
 import { initStaticMap } from './map.js';
+import { openWorkoutEditor } from './workout-editor.js';
 
 function sortTime(w) {
   if (w.source === 'manual' && w.manual_date) return Date.parse(`${w.manual_date}T12:00:00`) || 0;
@@ -23,7 +24,8 @@ function detailHtml(w, isManual, dateKey) {
   const when = isManual
     ? formatDateLabel(dateKey || w.manual_date)
     : `${formatDateLabel(dateKey)}, ${formatClock(w.started_at)} – ${formatClock(w.ended_at || w.started_at)}`;
-  const pace = w.distance_m > 15 && w.duration_s > 0 ? formatPace(w.duration_s / (w.distance_m / 1000)) : '—';
+  const speed = avgSpeedKmh(w.distance_m, w.duration_s);
+  const pace = formatPace(avgPaceSecPerKm(w.distance_m, w.duration_s));
   const stepsValue = w.steps_estimated
     ? `${formatNumber(w.steps)} <small class="stat-tile__approx">≈ примерно</small>`
     : formatNumber(w.steps);
@@ -31,7 +33,7 @@ function detailHtml(w, isManual, dateKey) {
   return `
     <div class="detail-meta">
       <span>${escapeHtml(when)}</span>
-      ${isManual ? '<span class="badge badge-manual">вручную</span>' : ''}
+      ${isManual ? '<span class="badge badge-manual">вручную</span>' : '<span class="badge badge-track">GPS-трек</span>'}
       ${w.pending ? '<span class="badge badge-pending">ожидает отправки</span>' : ''}
     </div>
     ${hasRoute ? '<div class="detail-map"></div>' : ''}
@@ -40,15 +42,15 @@ function detailHtml(w, isManual, dateKey) {
       ${tile('Шаги', stepsValue)}
       ${tile('Дистанция', escapeHtml(formatDistance(w.distance_m)))}
       ${tile('Время', escapeHtml(formatDurationWords(w.duration_s || 0)))}
+      ${tile('Скорость', escapeHtml(speed > 0 ? formatSpeed(speed) : '—'))}
       ${tile('Темп', escapeHtml(pace))}
       ${tile('Калории', escapeHtml(formatCalories(w.calories)))}
-      ${tile('Тип', isManual ? 'Ручная' : 'GPS-трек')}
     </div>
     ${isManual && w.note ? `<div class="detail-note"><span>Заметка:</span> ${escapeHtml(w.note)}</div>` : ''}
     ${isManual ? '<p class="hint-text">Запись добавлена администратором вручную и учитывается в общей статистике.</p>' : ''}`;
 }
 
-async function openDetail(workout, ctx) {
+async function openDetail(workout, ctx, container) {
   let item = workout;
   if (!workout.pending && workout.source !== 'manual' && workout.has_route) {
     try {
@@ -62,6 +64,23 @@ async function openDetail(workout, ctx) {
   const isManual = item.source === 'manual';
   const dateKey = workoutDateKey(item);
   let miniMap = null;
+
+  const actions = [];
+  if (ctx.isAdmin() && !item.pending) {
+    actions.push({
+      label: 'Редактировать',
+      kind: 'secondary',
+      onClick: (close) => {
+        close();
+        openWorkoutEditor(item, ctx, {
+          onSaved: () => {
+            if (container?.isConnected) renderHistory(container, ctx);
+          },
+        });
+      },
+    });
+  }
+  actions.push({ label: 'Закрыть', kind: 'primary', onClick: (close) => close() });
 
   openSheet({
     title: isManual ? `Ручная запись · ${formatDateLabel(dateKey)}` : 'Тренировка',
@@ -82,7 +101,7 @@ async function openDetail(workout, ctx) {
         miniMap?.remove();
       } catch { /* ignore */ }
     },
-    actions: [{ label: 'Закрыть', kind: 'secondary', onClick: (close) => close() }],
+    actions,
   });
 }
 
@@ -158,6 +177,6 @@ export function renderHistory(container, ctx) {
     const card = e.target.closest('.workout-card');
     if (!card) return;
     const w = byId.get(card.dataset.id);
-    if (w) openDetail(w, ctx);
+    if (w) openDetail(w, ctx, container);
   });
 }

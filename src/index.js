@@ -160,26 +160,47 @@ function estimateCalories(weightKg, durationS, distanceM) {
   return Math.round(metForSpeed(kmh) * (weightKg || 70) * (durationS / 3600));
 }
 
-function parseManualPayload(body, weightKg) {
+/** Общие числовые метрики тренировки: шаги, дистанция, время, калории (необязательное переопределение). */
+function parseMetricsPayload(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'Некорректные данные');
-  const date = body.date;
-  if (!isValidDateKey(date)) throw new HttpError(400, 'Укажите корректную дату');
   const steps = int(body.steps ?? 0, 0, 500000);
   if (steps === null) throw new HttpError(400, 'Шаги: целое число от 0 до 500 000');
   const distance = num(body.distance_m ?? 0, 0, 1000000);
   if (distance === null) throw new HttpError(400, 'Дистанция: от 0 до 1000 км');
   const duration = int(body.duration_s ?? 0, 0, 172800);
   if (duration === null) throw new HttpError(400, 'Время: от 0 до 48 часов');
+  if (steps === 0 && distance === 0 && duration === 0) {
+    throw new HttpError(400, 'Заполните хотя бы одно поле: шаги, дистанцию или время');
+  }
+  let calories = null;
+  if (body.calories !== undefined && body.calories !== null && body.calories !== '') {
+    calories = num(body.calories, 0, 100000);
+    if (calories === null) throw new HttpError(400, 'Калории: число от 0 до 100 000');
+    calories = Math.round(calories);
+  }
+  return { steps, distanceM: Math.round(distance * 10) / 10, duration, calories };
+}
+
+function parseManualPayload(body, weightKg) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'Некорректные данные');
+  const date = body.date;
+  if (!isValidDateKey(date)) throw new HttpError(400, 'Укажите корректную дату');
+  const metrics = parseMetricsPayload(body);
   let note = body.note ?? null;
   if (note !== null) {
     if (typeof note !== 'string') throw new HttpError(400, 'Заметка должна быть строкой');
     note = note.trim().slice(0, 200) || null;
   }
-  if (steps === 0 && distance === 0 && duration === 0) {
-    throw new HttpError(400, 'Заполните хотя бы одно поле: шаги, дистанцию или время');
-  }
-  const distanceM = Math.round(distance * 10) / 10;
-  return { date, steps, distanceM, duration, note, calories: estimateCalories(weightKg, duration, distanceM) };
+  return {
+    date,
+    steps: metrics.steps,
+    distanceM: metrics.distanceM,
+    duration: metrics.duration,
+    note,
+    calories: metrics.calories === null
+      ? estimateCalories(weightKg, metrics.duration, metrics.distanceM)
+      : metrics.calories,
+  };
 }
 
 function polygonAreaM2(points) {
@@ -245,6 +266,38 @@ function manualRow(row) {
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
+}
+
+function trackRow(row) {
+  return {
+    id: row.id,
+    source: 'track',
+    manual_date: null,
+    started_at: row.started_at,
+    ended_at: row.ended_at,
+    duration_s: row.duration_s,
+    steps: row.steps,
+    distance_m: row.distance_m,
+    calories: row.calories,
+    steps_estimated: row.steps_estimated ? 1 : 0,
+    note: row.note || null,
+    has_route: !!(row.route && row.route !== '[]'),
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+async function saveManualUpdate(env, userId, id, body, weightKg) {
+  const data = parseManualPayload(body, weightKg);
+  const startedAt = `${data.date}T00:00:00.000Z`;
+  const endedAt = new Date(Date.parse(startedAt) + data.duration * 1000).toISOString();
+  await env.DB.prepare(
+    `UPDATE workouts
+        SET started_at = ?, ended_at = ?, manual_date = ?, duration_s = ?, steps = ?, distance_m = ?,
+            calories = ?, note = ?, updated_at = datetime('now')
+      WHERE id = ? AND user_id = ? AND source = 'manual'`,
+  ).bind(startedAt, endedAt, data.date, data.duration, data.steps, data.distanceM, data.calories, data.note, id, userId).run();
+  return env.DB.prepare('SELECT * FROM workouts WHERE id = ? AND user_id = ?').bind(id, userId).first();
 }
 
 async function listWorkouts(env, userId) {
@@ -426,16 +479,7 @@ async function handleApi(request, env, url) {
 
       if (method === 'PUT' || method === 'PATCH') {
         const body = await readJson(request, 8 * 1024);
-        const data = parseManualPayload(body, profile.weight_kg);
-        const startedAt = `${data.date}T00:00:00.000Z`;
-        const endedAt = new Date(Date.parse(startedAt) + data.duration * 1000).toISOString();
-        await env.DB.prepare(
-          `UPDATE workouts
-              SET started_at = ?, ended_at = ?, manual_date = ?, duration_s = ?, steps = ?, distance_m = ?,
-                  calories = ?, note = ?, updated_at = datetime('now')
-            WHERE id = ? AND user_id = ? AND source = 'manual'`,
-        ).bind(startedAt, endedAt, data.date, data.duration, data.steps, data.distanceM, data.calories, data.note, id, userId).run();
-        const row = await env.DB.prepare('SELECT * FROM workouts WHERE id = ? AND user_id = ?').bind(id, userId).first();
+        const row = await saveManualUpdate(env, userId, id, body, profile.weight_kg);
         return jsonResponse({ entry: manualRow(row) });
       }
       if (method === 'DELETE') {
@@ -443,6 +487,31 @@ async function handleApi(request, env, url) {
         return jsonResponse({ ok: true });
       }
       throw new HttpError(405, 'Метод не поддерживается');
+    }
+
+    // Редактирование любой своей тренировки (трековой или ручной): шаги, дистанция, время, калории.
+    const adminWorkoutMatch = path.match(/^\/api\/admin\/workouts\/([A-Za-z0-9_-]{1,80})$/);
+    if (adminWorkoutMatch) {
+      if (method !== 'PUT' && method !== 'PATCH') throw new HttpError(405, 'Метод не поддерживается');
+      const id = adminWorkoutMatch[1];
+      const existing = await env.DB.prepare('SELECT * FROM workouts WHERE id = ? AND user_id = ?').bind(id, userId).first();
+      if (!existing) throw new HttpError(404, 'Тренировка не найдена');
+      const body = await readJson(request, 8 * 1024);
+      if (existing.source === 'manual') {
+        const row = await saveManualUpdate(env, userId, id, body, profile.weight_kg);
+        return jsonResponse({ entry: manualRow(row) });
+      }
+      const metrics = parseMetricsPayload(body);
+      const calories = metrics.calories === null
+        ? estimateCalories(profile.weight_kg, metrics.duration, metrics.distanceM)
+        : metrics.calories;
+      await env.DB.prepare(
+        `UPDATE workouts
+            SET steps = ?, distance_m = ?, duration_s = ?, calories = ?, updated_at = datetime('now')
+          WHERE id = ? AND user_id = ? AND source = 'track'`,
+      ).bind(metrics.steps, metrics.distanceM, metrics.duration, calories, id, userId).run();
+      const row = await env.DB.prepare('SELECT * FROM workouts WHERE id = ? AND user_id = ?').bind(id, userId).first();
+      return jsonResponse({ entry: trackRow(row) });
     }
 
     if (path === '/api/admin/territory' && method === 'PUT') {

@@ -18,6 +18,16 @@ export function caloriesFor(durationMs, kmh, weightKg) {
   return metForSpeed(kmh) * weight * (durationMs / 3600000);
 }
 
+/** Средняя скорость по дистанции и времени, км/ч. */
+export function avgSpeedKmh(distanceM, durationS) {
+  return durationS > 0 && distanceM > 0 ? (distanceM / durationS) * 3.6 : 0;
+}
+
+/** Средний темп, секунд на километр (Infinity, если данных нет). */
+export function avgPaceSecPerKm(distanceM, durationS) {
+  return durationS > 0 && distanceM > 0 ? durationS / (distanceM / 1000) : Infinity;
+}
+
 // ---------------------------------------------------------------------------
 // Даты (локальный часовой пояс устройства)
 // ---------------------------------------------------------------------------

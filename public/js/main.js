@@ -45,6 +45,14 @@ function applyTheme() {
   try { tg?.setBackgroundColor?.('bg_color'); } catch { /* ignore */ }
 }
 
+/** В полноэкранном режиме Telegram сверху видны кнопки «Закрыть»/«⋯» — опускаем интерфейс ниже. */
+function applyFullscreenState() {
+  let fullscreen = false;
+  try { fullscreen = !!tg?.isFullscreen; } catch { fullscreen = false; }
+  document.documentElement.classList.toggle('tg-fullscreen', fullscreen);
+  state.mapView?.refreshInsets?.();
+}
+
 function setupTelegram() {
   if (!tg) return;
   try { tg.ready(); } catch { /* ignore */ }
@@ -54,7 +62,10 @@ function setupTelegram() {
     if (typeof tg.isVersionAtLeast === 'function' && tg.isVersionAtLeast('8.0')) tg.requestFullscreen?.();
   } catch { /* старая версия клиента */ }
   applyTheme();
+  applyFullscreenState();
   try { tg.onEvent?.('themeChanged', applyTheme); } catch { /* ignore */ }
+  try { tg.onEvent?.('fullscreenChanged', applyFullscreenState); } catch { /* ignore */ }
+  try { tg.onEvent?.('contentSafeAreaChanged', () => state.mapView?.refreshInsets?.()); } catch { /* ignore */ }
 }
 
 // ---------------------------------------------------------------------------
@@ -175,9 +186,19 @@ function applyTerritory(points) {
   persistCache();
 }
 
+let retryTimer = null;
+function scheduleSyncRetry(delayMs) {
+  if (retryTimer) return;
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    backgroundSync();
+  }, delayMs);
+}
+
 async function backgroundSync() {
   if (syncing || !tracker) return;
   syncing = true;
+  let needRetry = false;
   try {
     const wasOffline = state.offline;
     const beforePending = pendingCount();
@@ -190,11 +211,15 @@ async function backgroundSync() {
       else if (state.tab === 'stats') renderStats(state.views.stats, ctx);
     }
     updateTabbarBadges();
+    // Сеть только что появилась, но отправка могла не успеть (например, гонка после reconnect) — повторим.
+    needRetry = state.offline || pendingCount() > 0;
   } catch (err) {
     console.warn('backgroundSync failed:', err?.message || err);
+    needRetry = true;
   } finally {
     syncing = false;
   }
+  if (needRetry) scheduleSyncRetry(state.offline ? 10000 : 2500);
 }
 
 // ---------------------------------------------------------------------------
@@ -267,6 +292,7 @@ const ctx = {
   tg,
   icons: ICONS,
   tracker: null,
+  isAdmin: () => state.isAdmin,
   getUser: () => state.user,
   getTerritory: () => state.territory,
   getWorkouts,

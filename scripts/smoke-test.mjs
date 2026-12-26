@@ -92,6 +92,7 @@ const TERRITORY_SQUARE = [
 
 const runId = Date.now().toString(36);
 const trackId = `smoke-track-${runId}`;
+const isLocal = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/.test(BASE_URL);
 const originalTerritory = [];
 
 async function main() {
@@ -231,6 +232,7 @@ async function main() {
       ['/api/admin/manual', 'POST'],
       ['/api/admin/manual/m_123', 'PUT'],
       ['/api/admin/manual/m_123', 'DELETE'],
+      ['/api/admin/workouts/smoke-x', 'PUT'],
       ['/api/admin/territory', 'PUT'],
     ];
     for (const [path, method] of checks) {
@@ -273,20 +275,71 @@ async function main() {
       { date: '2026-12-26', steps: 12.5 },
       { date: '2026-12-26', steps: -1 },
       { date: '2026-12-26', steps: 100, note: 123 },
+      { date: '2026-12-26', steps: 100, calories: -5 },
+      { date: '2026-12-26', steps: 100, calories: 'abc' },
     ];
     for (const body of bad) {
       const r = await call('/api/admin/manual', { method: 'POST', initData: adminInit, body });
       assert(r.status === 400, `ожидался 400 для ${JSON.stringify(body)}, получен ${r.status}`);
     }
   });
-  await check('админ редактирует ручную запись', async () => {
+  await check('админ редактирует ручную запись и задаёт калории вручную', async () => {
     const r = await call(`/api/admin/manual/${manualId}`, {
       method: 'PUT', initData: adminInit,
-      body: { date: '2026-12-25', steps: 4500, distance_m: 3600, duration_s: 2400, note: 'Исправлено' },
+      body: { date: '2026-12-25', steps: 4500, distance_m: 3600, duration_s: 2400, calories: 777, note: 'Исправлено' },
     });
     assert(r.status === 200, `status=${r.status}`);
     assert(r.data.entry.steps === 4500 && r.data.entry.manual_date === '2026-12-25' && r.data.entry.note === 'Исправлено', 'изменения не применились');
+    assert(r.data.entry.calories === 777, `калории не переопределились: ${r.data.entry.calories}`);
   });
+  await check('PUT /api/admin/workouts/:id редактирует ручную запись (шаги, дистанция, время, калории)', async () => {
+    const r = await call(`/api/admin/workouts/${manualId}`, {
+      method: 'PUT', initData: adminInit,
+      body: { date: '2026-12-25', steps: 4600, distance_m: 3600, duration_s: 2400, calories: 555, note: 'Через общий редактор' },
+    });
+    assert(r.status === 200, `status=${r.status} ${JSON.stringify(r.data)}`);
+    assert(r.data.entry.steps === 4600 && r.data.entry.calories === 555 && r.data.entry.duration_s === 2400 && r.data.entry.distance_m === 3600, 'значения не обновились');
+    assert(r.data.entry.note === 'Через общий редактор' && r.data.entry.source === 'manual', 'заметка/тип не совпали');
+  });
+  await check('PUT /api/admin/workouts/:id: чужая тренировка → 404', async () => {
+    const r = await call(`/api/admin/workouts/${trackId}`, {
+      method: 'PUT', initData: adminInit,
+      body: { steps: 1, distance_m: 10, duration_s: 10, calories: 1 },
+    });
+    assert(r.status === 404, `status=${r.status}`);
+  });
+  if (isLocal) {
+    const adminTrackId = `smoke-admin-track-${runId}`;
+    await check('админ редактирует свою трековую тренировку (маршрут сохраняется)', async () => {
+      const now = Date.now();
+      const create = await call('/api/workouts', {
+        method: 'POST', initData: adminInit,
+        body: {
+          id: adminTrackId,
+          started_at: new Date(now - 600_000).toISOString(),
+          ended_at: new Date(now).toISOString(),
+          duration_s: 600, steps: 900, distance_m: 850, calories: 60, steps_estimated: 0,
+          route: [[[53.6786, 23.8482, now - 600_000], [53.6787, 23.8483, now - 599_000]]],
+        },
+      });
+      assert(create.status === 201, `создание: status=${create.status}`);
+      const badUpd = await call(`/api/admin/workouts/${adminTrackId}`, { method: 'PUT', initData: adminInit, body: { steps: 0, distance_m: 0, duration_s: 0 } });
+      assert(badUpd.status === 400, `пустые метрики: status=${badUpd.status}`);
+      const upd = await call(`/api/admin/workouts/${adminTrackId}`, {
+        method: 'PUT', initData: adminInit,
+        body: { steps: 333, distance_m: 1000, duration_s: 600, calories: 88 },
+      });
+      assert(upd.status === 200, `status=${upd.status} ${JSON.stringify(upd.data)}`);
+      const e = upd.data.entry;
+      assert(e.source === 'track' && e.steps === 333 && e.distance_m === 1000 && e.duration_s === 600 && e.calories === 88, 'метрики не обновились');
+      assert(e.has_route === true, 'маршрут должен сохраниться');
+      const detail = await call(`/api/workouts/${adminTrackId}`, { initData: adminInit });
+      assert(detail.status === 200 && detail.data.workout.route.length === 1 && detail.data.workout.route[0].length === 2, 'маршрут повреждён');
+      assert(detail.data.workout.steps === 333 && detail.data.workout.calories === 88, 'детальная запись не обновилась');
+    });
+  } else {
+    console.log('  (позитивное редактирование трековой тренировки пропущено: не локальный сервер)');
+  }
   await check('нельзя редактировать/удалить чужую или трековую запись через /api/admin/manual', async () => {
     const r1 = await call(`/api/admin/manual/${trackId}`, { method: 'PUT', initData: adminInit, body: { date: '2026-12-25', steps: 1 } });
     assert(r1.status === 404, `PUT track: status=${r1.status}`);

@@ -126,6 +126,7 @@ export function initMapView(container, ctx) {
   const $ = (sel) => container.querySelector(sel);
   const refs = {
     mapEl: $('#leaflet-map'),
+    hud: $('#hud'),
     statusChip: $('#status-chip'),
     statusText: $('#status-text'),
     estBadge: $('#est-badge'),
@@ -164,6 +165,8 @@ export function initMapView(container, ctx) {
     attributionControl: false,
     minZoom: 14,
     maxZoom: 20,
+    zoomSnap: 0.25,
+    zoomDelta: 0.5,
   });
   map.setView(initialCenter, 17);
 
@@ -210,6 +213,18 @@ export function initMapView(container, ctx) {
   ).addTo(map);
 
   let pendingFit = false;
+  // В полноэкранном режиме HUD опущен на 56px ниже — на столько же сдвигаем и отступ карты (fallback).
+  const fullscreenExtraTop = () => (document.documentElement.classList.contains('tg-fullscreen') ? 56 : 0);
+
+  // Отступ сверху = фактическая нижняя граница HUD (учитывает safe-area, кнопки Telegram и т.п.).
+  function topPaddingPx() {
+    const hudRect = refs.hud.getBoundingClientRect();
+    const mapRect = refs.mapEl.getBoundingClientRect();
+    if (hudRect.height > 0 && mapRect.height > 0) {
+      return Math.max(178, Math.ceil(hudRect.bottom - mapRect.top) + 18);
+    }
+    return 178 + fullscreenExtraTop();
+  }
 
   // Вписываем территорию в видимую область между HUD и кнопками управления.
   function fitTerritory(animate = false) {
@@ -219,7 +234,7 @@ export function initMapView(container, ctx) {
     }
     const bounds = L.latLngBounds(territoryPoints.map((p) => [p.lat, p.lng]));
     map.fitBounds(bounds, {
-      paddingTopLeft: [28, 178],
+      paddingTopLeft: [28, topPaddingPx()],
       paddingBottomRight: [28, 112],
       maxZoom: 18,
       animate,
@@ -620,6 +635,9 @@ export function initMapView(container, ctx) {
         if (!tracker.started) fitTerritory(false);
       }
     },
+    refreshInsets: () => {
+      if (!tracker.started) fitTerritory(true);
+    },
     getMap: () => map,
   };
 }
@@ -637,6 +655,11 @@ export function initStaticMap(el, { territory = [], route = [], center = null, z
     boxZoom: false,
     keyboard: false,
     tap: interactive,
+    // Мини-карта живёт внутри шторки, которую могут закрыть в любой момент — без анимаций,
+    // чтобы отложенные кадры анимации не сработали после map.remove().
+    zoomAnimation: false,
+    fadeAnimation: false,
+    markerZoomAnimation: false,
   });
   let initialCenter = center;
   if (!initialCenter && territory.length >= 3) {
@@ -703,9 +726,15 @@ export function initStaticMap(el, { territory = [], route = [], center = null, z
   }
   if (boundsPoints.length >= 2) {
     try {
-      map.fitBounds(L.latLngBounds(boundsPoints), { padding: [26, 26], maxZoom: 19 });
+      map.fitBounds(L.latLngBounds(boundsPoints), { padding: [26, 26], maxZoom: 19, animate: false });
     } catch { /* ignore */ }
   }
-  setTimeout(() => map.invalidateSize(), 60);
+  // Если шторку закрыли раньше, чем сработал таймер, карта уже удалена — не трогаем её.
+  const invalidateTimer = setTimeout(() => {
+    try {
+      if (map.getContainer()?.isConnected) map.invalidateSize();
+    } catch { /* ignore */ }
+  }, 60);
+  map.once('unload', () => clearTimeout(invalidateTimer));
   return map;
 }

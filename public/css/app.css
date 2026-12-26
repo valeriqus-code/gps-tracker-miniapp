@@ -66,6 +66,16 @@
   --sep: var(--tg-theme-section-separator-color, var(--fb-sep));
   --safe-top: var(--tg-safe-area-inset-top, env(safe-area-inset-top, 0px));
   --safe-bottom: var(--tg-safe-area-inset-bottom, env(safe-area-inset-bottom, 0px));
+  --content-top: var(--tg-content-safe-area-inset-top, 0px);
+  /* Верхний отступ интерфейса: безопасная зона + область контента (кнопки Telegram) */
+  --ui-top: max(var(--safe-top), var(--content-top));
+}
+
+/* В полноэкранном режиме Telegram рисует поверх приложения кнопки «Закрыть» и «⋯»:
+   опускаем HUD, заголовки, баннеры и тосты ниже них. Если клиент передаёт
+   content-safe-area — используем её, иначе минимум 56px под строку кнопок. */
+:root.tg-fullscreen {
+  --ui-top: max(calc(var(--safe-top) + 56px), var(--content-top));
 }
 
 /* ---------------------------------------------------------------- reset */
@@ -157,7 +167,7 @@ svg {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: calc(var(--safe-top) + 12px) 16px 10px;
+  padding: calc(var(--ui-top) + 12px) 16px 10px;
   background: var(--bg);
   background: color-mix(in srgb, var(--bg) 90%, transparent);
   -webkit-backdrop-filter: blur(12px);
@@ -423,6 +433,72 @@ svg {
   flex: 1;
 }
 
+/* редактор метрик: 2 колонки, поле темпа «мин : сек» */
+.field-row--2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.input-wrap--split {
+  gap: 2px;
+  padding: 0 10px;
+}
+
+.input-wrap--split input {
+  flex: 1 1 0;
+  text-align: center;
+  padding-left: 0;
+  padding-right: 0;
+}
+
+.input-wrap--split input[data-metric="paceSec"] {
+  flex: 0.8 1 0;
+}
+
+.pace-sep {
+  flex: none;
+  padding: 0 1px;
+  color: var(--hint);
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.metrics-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.metrics-editor .input-wrap {
+  background: var(--bg2);
+}
+
+.editor-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--hint);
+}
+
+.editor-static {
+  padding: 12px 13px;
+  border-radius: 14px;
+  background: var(--bg2);
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.editor-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--hint);
+}
+
 /* ---------------------------------------------------------------- сегментированный переключатель */
 
 .segmented {
@@ -480,6 +556,11 @@ svg {
 .badge-pending {
   background: var(--pending-bg);
   color: var(--pending-fg);
+}
+
+.badge-track {
+  background: var(--good-bg);
+  color: var(--good-fg);
 }
 
 /* ---------------------------------------------------------------- таббар */
@@ -601,7 +682,7 @@ svg {
 .hud {
   position: absolute;
   z-index: 5;
-  top: calc(var(--safe-top) + 10px);
+  top: calc(var(--ui-top) + 10px);
   left: 10px;
   right: 10px;
   padding: 11px 14px 12px;
@@ -763,7 +844,7 @@ svg {
 .gps-warning {
   position: absolute;
   z-index: 6;
-  top: calc(var(--safe-top) + 168px);
+  top: calc(var(--ui-top) + 168px);
   left: 14px;
   right: 14px;
   padding: 9px 13px;
@@ -787,7 +868,7 @@ svg {
 }
 
 .zone-banner:not([hidden]) ~ .gps-warning {
-  top: calc(var(--safe-top) + 216px);
+  top: calc(var(--ui-top) + 216px);
 }
 
 /* легенда цветов линии маршрута (показывается, когда маршрут есть) */
@@ -1949,7 +2030,7 @@ svg {
 .toasts {
   position: fixed;
   z-index: 4000;
-  top: calc(var(--safe-top) + 10px);
+  top: calc(var(--ui-top) + 10px);
   left: 12px;
   right: 12px;
   display: flex;
