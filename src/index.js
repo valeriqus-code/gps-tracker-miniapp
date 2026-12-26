@@ -439,8 +439,9 @@ async function handleApi(request, env, url) {
         if (Array.isArray(parsed)) route = parsed;
       } catch { /* повреждённый маршрут игнорируем */ }
     }
-    // Старые ручные записи без сохранённого маршрута — рисуем круги на лету по текущей территории.
-    if (route.length === 0 && row.source === 'manual') {
+    // Ручные записи: маршрут-круги всегда строим по актуальной территории и текущей модели ходьбы
+    // (детерминированно), чтобы даже старые записи и записи после смены границы выглядели корректно.
+    if (row.source === 'manual') {
       try {
         const generated = buildManualRoute({
           territory: await getTerritory(env),
