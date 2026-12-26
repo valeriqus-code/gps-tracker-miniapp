@@ -790,6 +790,53 @@ svg {
   top: calc(var(--safe-top) + 216px);
 }
 
+/* легенда цветов линии маршрута (показывается, когда маршрут есть) */
+.route-legend {
+  position: absolute;
+  z-index: 6;
+  left: 10px;
+  bottom: 118px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(13, 18, 28, 0.8);
+  color: #e8eef8;
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1;
+  white-space: nowrap;
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.3);
+  pointer-events: none;
+}
+
+.route-legend__title {
+  color: #93a4bc;
+}
+
+.route-legend__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.route-legend__item i {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  box-shadow: 0 0 6px rgba(255, 190, 40, 0.55);
+}
+
+.route-legend__unit {
+  color: #93a4bc;
+}
+
 .map-fabs {
   position: absolute;
   z-index: 6;

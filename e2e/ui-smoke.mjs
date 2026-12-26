@@ -168,13 +168,38 @@ async function walkGeo(context, positions, intervalMs = 300) {
   }
 }
 
-/** Точка на восточной границе стадиона на широте центра. */
-function eastEdgeLng() {
-  const a = { lat: 53.679615, lng: 23.836005 };
-  const b = { lat: 53.678234, lng: 23.835623 };
-  const lat = 53.67883;
-  const t = (a.lat - lat) / (a.lat - b.lat);
-  return a.lng + (b.lng - a.lng) * t;
+// Центр актуальной территории (полигон из админ-панели).
+const SITE_CENTER = { lat: 53.67858225, lng: 23.8481875 };
+
+/**
+ * План выхода за границу территории: берём текущий полигон из API, середину его ребра P0–P1
+ * и внешнюю нормаль. Точки идут шагом 1.7 м (≈20 км/ч, в пределах фильтра 25 км/ч):
+ * от 4 м внутри до 13 м снаружи (за буфером 10 м) и обратно.
+ */
+async function boundaryWalkPlan(initData) {
+  const res = await api('/api/territory', initData);
+  const pts = res.data.points;
+  const center = {
+    lat: pts.reduce((s, p) => s + p.lat, 0) / pts.length,
+    lng: pts.reduce((s, p) => s + p.lng, 0) / pts.length,
+  };
+  const mLat = 111320;
+  const mLng = 111320 * Math.cos((center.lat * Math.PI) / 180);
+  const xy = pts.map((p) => [(p.lng - center.lng) * mLng, (p.lat - center.lat) * mLat]);
+  const mx = (xy[0][0] + xy[1][0]) / 2;
+  const my = (xy[0][1] + xy[1][1]) / 2;
+  const len = Math.hypot(mx, my) || 1;
+  const nx = mx / len;
+  const ny = my / len;
+  const at = (offset) => ({
+    lat: center.lat + (my + ny * offset) / mLat,
+    lng: center.lng + (mx + nx * offset) / mLng,
+  });
+  const out = [];
+  for (let k = 0; k <= 10; k++) out.push(at(-4 + 1.7 * k)); // -4 … +13 м
+  const back = [];
+  for (let k = 9; k >= -2; k--) back.push(at(-4 + 1.7 * k)); // +11.3 … -7.4 м
+  return { start: at(-4), out, back };
 }
 
 function todayKeyMoscow() {
@@ -195,7 +220,7 @@ async function main() {
   // =========================================================================
   // ПОЛЬЗОВАТЕЛЬ: трекинг, граница, история, статистика, профиль, офлайн
   // =========================================================================
-  const userGeo = { latitude: 53.67883, longitude: 23.83505, accuracy: 6 };
+  const userGeo = { latitude: SITE_CENTER.lat, longitude: SITE_CENTER.lng, accuracy: 6 };
   const { context, page, errors } = await openApp(browser, {
     name: 'обычный пользователь',
     initData: userInit,
@@ -254,8 +279,8 @@ async function main() {
     assert(await page.locator('#est-badge').isHidden(), 'бейдж «примерно» не должен показываться при работающем датчике');
   });
 
-  await step('движение внутри территории: дистанция, зелёный маршрут, таймер', async () => {
-    const base = { lat: 53.67883, lng: 23.83505 };
+  await step('движение внутри территории: дистанция, цветная линия со свечением, легенда, таймер', async () => {
+    const base = SITE_CENTER;
     const positions = [];
     for (let i = 1; i <= 7; i++) {
       positions.push({ lat: base.lat + i * 0.000011, lng: base.lng + i * 0.000009 });
@@ -266,7 +291,11 @@ async function main() {
     const time = await page.locator('#hud-time').textContent();
     assert(dist >= 6, `дистанция слишком мала: ${dist} м`);
     assert(digitStr(time).length > 0 && time !== '00:00', `таймер не идёт: ${time}`);
-    assert((await page.locator('.leaflet-overlay-pane path[stroke="#22c55e"]').count()) >= 1, 'нет зелёной линии маршрута');
+    assert((await page.locator('.route-line--core').count()) >= 1, 'нет цветной линии маршрута');
+    assert((await page.locator('.route-line--glow').count()) >= 1, 'нет свечения под линией маршрута');
+    const coreStroke = await page.locator('.route-line--core').first().getAttribute('stroke');
+    assert(['#ffd60a', '#ff9f0a', '#ff453a'].includes(coreStroke), `неожиданный цвет линии: ${coreStroke}`);
+    assert(await page.locator('#route-legend').isVisible(), 'легенда скорости линии не показана');
     const speed = await page.locator('#hud-speed').textContent();
     assert(speed !== '0,0 км/ч', `скорость не отображается: ${speed}`);
     await page.screenshot({ path: join(SHOTS_DIR, '03-map-tracking.png') });
@@ -306,29 +335,26 @@ async function main() {
     assert(calls.includes('disableClosingConfirmation'), 'подтверждение закрытия не отключено после стопа');
     const after = (await api('/api/workouts', userInit)).data.workouts.length;
     assert(after === before + 1, `тренировка не сохранилась на сервере (${before} → ${after})`);
-    assert((await page.locator('.leaflet-overlay-pane path[stroke="#22c55e"]').count()) === 0, 'маршрут не очистился после стопа');
+    assert((await page.locator('.route-line--inside').count()) === 0, 'маршрут не очистился после стопа');
+    assert(await page.locator('#route-legend').isHidden(), 'легенда маршрута не скрылась после стопа');
   });
 
   console.log('\n2. Выход за границу территории');
-  await step('старт у восточной границы и выход за буфер 10 м → авто-пауза', async () => {
-    const lat = 53.67883;
-    const edge = eastEdgeLng();
-    const mPerLng = 111320 * Math.cos((lat * Math.PI) / 180);
-    const stepLng = 1.8 / mPerLng;
-    const startLng = edge - 4 / mPerLng;
-    await context.setGeolocation({ latitude: lat, longitude: startLng, accuracy: 6 });
+  await step('старт у границы территории и выход за буфер 10 м → авто-пауза', async () => {
+    const plan = await boundaryWalkPlan(userInit);
+    await context.setGeolocation({ latitude: plan.start.lat, longitude: plan.start.lng, accuracy: 6 });
     await sleep(300);
     await confirmStart(page);
     await waitStatus(page, 'Идёт запись');
+    await sleep(300);
 
-    const outPositions = [];
-    for (let k = 1; k <= 9; k++) outPositions.push({ lat, lng: startLng + k * stepLng });
-    await walkGeo(context, outPositions, 300);
+    await walkGeo(context, plan.out, 300);
     await sleep(400);
 
     await waitStatus(page, 'Вне территории — пауза');
     assert(await page.locator('#zone-banner').isVisible(), 'баннер «вне территории» не показан');
-    assert((await page.locator('.leaflet-overlay-pane path[stroke="#fb923c"]').count()) >= 1, 'нет оранжевого пунктира снаружи');
+    assert((await page.locator('.route-line--outside').count()) >= 1, 'нет оранжевого пунктира снаружи');
+    assert((await page.locator('.route-line--core').count()) >= 1, 'нет цветной линии на участке внутри территории');
     await page.screenshot({ path: join(SHOTS_DIR, '08-map-outside.png') });
 
     const t1 = await page.locator('#hud-time').textContent();
@@ -340,16 +366,14 @@ async function main() {
     assert(d1 === d2, `дистанция росла вне территории: ${d1} → ${d2}`);
 
     // возвращаемся тем же темпом
-    const backPositions = [];
-    for (let k = 8; k >= -3; k--) backPositions.push({ lat, lng: startLng + k * stepLng });
-    await walkGeo(context, backPositions, 300);
+    await walkGeo(context, plan.back, 300);
     await sleep(500);
 
     await waitStatus(page, 'Идёт запись');
     assert(await page.locator('#zone-banner').isHidden(), 'баннер вне территории не скрылся');
     const d3 = num(await page.locator('#hud-dist').textContent());
     assert(d3 > d2, `после возврата дистанция не продолжила расти: ${d2} → ${d3}`);
-    assert((await page.locator('.leaflet-overlay-pane path[stroke="#22c55e"]').count()) >= 2, 'маршрут должен разбиться на 2 зелёных сегмента');
+    assert((await page.locator('.route-line--core').count()) >= 2, 'маршрут внутри должен разбиться на 2 сегмента (до выхода и после возврата)');
     await page.screenshot({ path: join(SHOTS_DIR, '09-map-returned.png') });
   });
 
@@ -374,7 +398,8 @@ async function main() {
     await page.locator('.workout-card').first().click();
     await page.locator('.sheet .detail-map.leaflet-container').waitFor({ timeout: 5000 });
     await sleep(600);
-    assert((await page.locator('.detail-map .leaflet-overlay-pane path').count()) >= 1, 'на мини-карте нет маршрута');
+    assert((await page.locator('.detail-map .route-line--core').count()) >= 1, 'на мини-карте нет маршрута');
+    assert((await page.locator('.detail-map .route-line--glow').count()) >= 1, 'на мини-карте нет свечения маршрута');
     await page.screenshot({ path: join(SHOTS_DIR, '07-history-detail.png') });
     await page.locator('.sheet .btn', { hasText: 'Закрыть' }).click();
     await sleep(300);
@@ -447,12 +472,15 @@ async function main() {
     await context.setOffline(true);
     await sleep(400);
 
-    await context.setGeolocation({ latitude: 53.67875, longitude: 23.8350, accuracy: 6 });
+    const offlineStart = { lat: SITE_CENTER.lat - 0.00008, lng: SITE_CENTER.lng - 0.0001 };
+    await context.setGeolocation({ latitude: offlineStart.lat, longitude: offlineStart.lng, accuracy: 6 });
     await sleep(300);
     await confirmStart(page);
     await waitStatus(page, 'Идёт запись');
     const positions = [];
-    for (let i = 1; i <= 5; i++) positions.push({ lat: 53.67875 + i * 0.000011, lng: 23.8350 + i * 0.000008 });
+    for (let i = 1; i <= 5; i++) {
+      positions.push({ lat: offlineStart.lat + i * 0.000011, lng: offlineStart.lng + i * 0.000008 });
+    }
     await walkGeo(context, positions, 300);
     await sleep(500);
 
@@ -485,12 +513,15 @@ async function main() {
   await step('восстановление тренировки после закрытия/перезагрузки приложения', async () => {
     await page.locator('.tabbar__btn[data-tab="map"]').click();
     await sleep(300);
-    await context.setGeolocation({ latitude: 53.6789, longitude: 23.8349, accuracy: 6 });
+    const restoreStart = { lat: SITE_CENTER.lat + 0.00006, lng: SITE_CENTER.lng - 0.00008 };
+    await context.setGeolocation({ latitude: restoreStart.lat, longitude: restoreStart.lng, accuracy: 6 });
     await sleep(300);
     await confirmStart(page);
     await waitStatus(page, 'Идёт запись');
     const positions = [];
-    for (let i = 1; i <= 5; i++) positions.push({ lat: 53.6789 + i * 0.000011, lng: 23.8349 + i * 0.000008 });
+    for (let i = 1; i <= 5; i++) {
+      positions.push({ lat: restoreStart.lat + i * 0.000011, lng: restoreStart.lng + i * 0.000008 });
+    }
     await walkGeo(context, positions, 300);
     await sleep(500);
     const distBefore = num(await page.locator('#hud-dist').textContent());
@@ -514,7 +545,7 @@ async function main() {
     const stepsAfter = num(await page.locator('#hud-steps').textContent());
     assert(Math.abs(distAfter - distBefore) <= 2, `дистанция не восстановилась: ${distBefore} → ${distAfter}`);
     assert(stepsAfter >= stepsBefore, `шаги не восстановились: ${stepsBefore} → ${stepsAfter}`);
-    assert((await page.locator('.leaflet-overlay-pane path[stroke="#22c55e"]').count()) >= 1, 'маршрут не восстановлен на карте');
+    assert((await page.locator('.route-line--core').count()) >= 1, 'маршрут не восстановлен на карте');
     const calls = await page.evaluate(() => window.__tgCalls);
     assert(calls.includes('enableClosingConfirmation'), 'подтверждение закрытия не включено после восстановления');
     await page.screenshot({ path: join(SHOTS_DIR, '19-restored.png') });
@@ -528,12 +559,15 @@ async function main() {
   });
 
   await step('без датчика шаги оцениваются по дистанции и подписываются «примерно»', async () => {
-    await context.setGeolocation({ latitude: 53.6789, longitude: 23.8349, accuracy: 6 });
+    const estStart = { lat: SITE_CENTER.lat - 0.00005, lng: SITE_CENTER.lng + 0.00006 };
+    await context.setGeolocation({ latitude: estStart.lat, longitude: estStart.lng, accuracy: 6 });
     await sleep(300);
     await confirmStart(page);
     await waitStatus(page, 'Идёт запись');
     const positions = [];
-    for (let i = 1; i <= 5; i++) positions.push({ lat: 53.6789 + i * 0.000011, lng: 23.8349 + i * 0.000008 });
+    for (let i = 1; i <= 5; i++) {
+      positions.push({ lat: estStart.lat + i * 0.000011, lng: estStart.lng + i * 0.000008 });
+    }
     await walkGeo(context, positions, 300);
     // датчик движения не шлёт данные — через 6 секунд должен включиться режим оценки
     await sleep(6400);
@@ -562,7 +596,7 @@ async function main() {
   // =========================================================================
   // АДМИНИСТРАТОР: ручные записи и редактор территории
   // =========================================================================
-  const adminGeo = { latitude: 53.67883, longitude: 23.83505, accuracy: 6 };
+  const adminGeo = { latitude: SITE_CENTER.lat, longitude: SITE_CENTER.lng, accuracy: 6 };
   const adminApp = await openApp(browser, {
     name: 'администратор',
     initData: adminInit,
@@ -682,12 +716,12 @@ async function main() {
   await step('«По умолчанию» и сохранение границы на сервере', async () => {
     await ap.locator('#terr-default').click();
     await sleep(400);
-    assert((await ap.locator('.territory-row__coords').first().textContent()).trim() === '53.679728, 23.834515', 'граница по умолчанию не подставилась');
+    assert((await ap.locator('.territory-row__coords').first().textContent()).trim() === '53.679383, 23.847796', 'граница по умолчанию не подставилась');
     await ap.screenshot({ path: join(SHOTS_DIR, '17-admin-territory-edited.png') });
     await ap.locator('#terr-save').click();
     await ap.locator('.toast', { hasText: 'Граница территории обновлена' }).waitFor({ timeout: 4000 });
     const terr = await api('/api/territory', adminInit);
-    assert(terr.data.points.length === 4 && terr.data.points[0].lat === 53.679728 && terr.data.points[0].lng === 23.834515, 'граница на сервере не совпала');
+    assert(terr.data.points.length === 4 && terr.data.points[0].lat === 53.679383 && terr.data.points[0].lng === 23.847796, 'граница на сервере не совпала');
   });
 
   await step('статистика и история у админа открываются без ошибок', async () => {

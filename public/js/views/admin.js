@@ -12,13 +12,14 @@ const TILE_SATELLITE =
   'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
 const TILE_LABELS =
   'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}';
-const DEFAULT_CENTER = [53.67883, 23.83505];
+const DEFAULT_CENTER = [53.67858225, 23.8481875];
 
+// Актуальная граница территории (та, что выставлена в админ-панели).
 const DEFAULT_TERRITORY = [
-  { lat: 53.679728, lng: 23.834515 },
-  { lat: 53.679615, lng: 23.836005 },
-  { lat: 53.678234, lng: 23.835623 },
-  { lat: 53.678370, lng: 23.834132 },
+  { lat: 53.679383, lng: 23.847796 },
+  { lat: 53.677932, lng: 23.847238 },
+  { lat: 53.677775, lng: 23.848629 },
+  { lat: 53.679239, lng: 23.849087 },
 ];
 
 const round6 = (v) => Math.round(v * 1e6) / 1e6;

@@ -4,8 +4,11 @@ import {
   formatPace, formatCalories, toast, openSheet, confirmDialog, vibrate, haptic, plural,
 } from '../ui.js';
 import { requestMotionPermission } from '../steps.js';
+import { polygonMean } from '../geo.js';
+import { buildRouteRuns, ROUTE_CLASS_COLORS, ROUTE_GLOW_COLOR, ROUTE_CLASS_LABELS } from '../route-pace.js';
 
-const CENTER = [53.67883, 23.83505];
+// Запасной центр, если территория ещё не загружена (центр полигона по умолчанию).
+const DEFAULT_CENTER = [53.67858225, 23.8481875];
 
 const TILE_SATELLITE =
   'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
@@ -21,8 +24,38 @@ const STATUS_TEXT = {
   outside: 'Вне территории — пауза',
 };
 
-const INSIDE_STYLE = { color: '#22c55e', weight: 4.5, opacity: 0.95, lineJoin: 'round', lineCap: 'round', interactive: false };
-const OUTSIDE_STYLE = { color: '#fb923c', weight: 3, opacity: 0.9, dashArray: '3 7', lineJoin: 'round', lineCap: 'round', interactive: false };
+// Вне территории — оранжевый пунктир (в зачёт не идёт).
+const OUTSIDE_STYLE = {
+  pane: 'routeOutside',
+  color: '#fb923c',
+  weight: 3,
+  opacity: 0.9,
+  dashArray: '3 7',
+  lineJoin: 'round',
+  lineCap: 'round',
+  interactive: false,
+  className: 'route-line route-line--outside',
+};
+// Внутри территории — толстая тёплая линия со свечением, цвет по скорости.
+const ROUTE_GLOW_STYLE = {
+  pane: 'routeGlow',
+  color: ROUTE_GLOW_COLOR,
+  weight: 17,
+  opacity: 0.32,
+  lineJoin: 'round',
+  lineCap: 'round',
+  interactive: false,
+  className: 'route-line route-line--inside route-line--glow',
+};
+const ROUTE_CORE_STYLE = {
+  pane: 'routeCore',
+  weight: 6.5,
+  opacity: 0.96,
+  lineJoin: 'round',
+  lineCap: 'round',
+  interactive: false,
+  className: 'route-line route-line--inside route-line--core',
+};
 
 const NOTICE_HTML = `
   <ul class="notice-list">
@@ -61,6 +94,14 @@ const TEMPLATE = `
     <div class="zone-banner" id="zone-banner" hidden>⚠ Вы вне территории — отсчёт на паузе. Вернитесь в зону.</div>
     <div class="gps-warning" id="gps-warning" hidden></div>
 
+    <div class="route-legend" id="route-legend" hidden aria-label="Цвет линии маршрута зависит от скорости">
+      <span class="route-legend__title">Темп линии</span>
+      <span class="route-legend__item"><i style="background:${ROUTE_CLASS_COLORS[0]}"></i>${ROUTE_CLASS_LABELS[0]}</span>
+      <span class="route-legend__item"><i style="background:${ROUTE_CLASS_COLORS[1]}"></i>${ROUTE_CLASS_LABELS[1]}</span>
+      <span class="route-legend__item"><i style="background:${ROUTE_CLASS_COLORS[2]}"></i>${ROUTE_CLASS_LABELS[2]}</span>
+      <span class="route-legend__unit">км/ч</span>
+    </div>
+
     <div class="map-fabs">
       <button type="button" class="fab is-active" id="fab-locate" aria-label="Центрировать на мне" title="Центрировать на мне"></button>
       <button type="button" class="fab" id="fab-layers" aria-label="Переключить слой карты" aria-pressed="false" title="Спутник / схема"></button>
@@ -97,6 +138,7 @@ export function initMapView(container, ctx) {
     kcal: $('#hud-kcal'),
     zoneBanner: $('#zone-banner'),
     gpsWarning: $('#gps-warning'),
+    routeLegend: $('#route-legend'),
     fabLocate: $('#fab-locate'),
     fabLayers: $('#fab-layers'),
     btnStart: $('#btn-start'),
@@ -108,13 +150,22 @@ export function initMapView(container, ctx) {
 
   // ------------------------------------------------------------------ карта
 
+  const territoryCenter = (points) => {
+    if (Array.isArray(points) && points.length >= 3) {
+      const mean = polygonMean(points);
+      return [mean.lat, mean.lng];
+    }
+    return DEFAULT_CENTER;
+  };
+  const initialCenter = territoryCenter(ctx.getTerritory());
+
   const map = L.map(refs.mapEl, {
     zoomControl: false,
     attributionControl: false,
     minZoom: 14,
     maxZoom: 20,
   });
-  map.setView(CENTER, 17);
+  map.setView(initialCenter, 17);
 
   // Атрибуция — в левом нижнем углу, над панелью кнопок «Старт/Пауза/Стоп»
   L.control.attribution({ position: 'bottomleft', prefix: false }).addTo(map);
@@ -158,23 +209,58 @@ export function initMapView(container, ctx) {
     },
   ).addTo(map);
 
+  let pendingFit = false;
+
+  // Вписываем территорию в видимую область между HUD и кнопками управления.
+  function fitTerritory(animate = false) {
+    if (territoryPoints.length < 3) {
+      map.setView(territoryCenter(territoryPoints), 17, { animate });
+      return;
+    }
+    const bounds = L.latLngBounds(territoryPoints.map((p) => [p.lat, p.lng]));
+    map.fitBounds(bounds, {
+      paddingTopLeft: [28, 178],
+      paddingBottomRight: [28, 112],
+      maxZoom: 18,
+      animate,
+    });
+  }
+
   function setTerritory(points) {
     territoryPoints = (points || []).map((p) => ({ lat: p.lat, lng: p.lng }));
     territoryLayer.setLatLngs(territoryPoints.map((p) => [p.lat, p.lng]));
+    if (tracker.started) return;
+    if (refs.mapEl.offsetParent !== null) {
+      fitTerritory(true);
+      follow = true;
+      updateLocateFab();
+    } else {
+      pendingFit = true;
+    }
   }
 
   // ------------------------------------------------------------------ маршрут
 
-  const routeGroup = L.layerGroup().addTo(map);
-  const insideStore = [];
-  const outsideStore = [];
+  // Отдельные панели: снаружи (пунктир) → свечение → цветная линия → маркер.
+  const outsidePane = map.createPane('routeOutside');
+  outsidePane.style.zIndex = '405';
+  outsidePane.style.pointerEvents = 'none';
+  const glowPane = map.createPane('routeGlow');
+  glowPane.style.zIndex = '410';
+  glowPane.style.pointerEvents = 'none';
+  const corePane = map.createPane('routeCore');
+  corePane.style.zIndex = '420';
+  corePane.style.pointerEvents = 'none';
 
-  function syncSegments(segments, store, style) {
+  const outsideStore = [];
+  const insideSegState = [];
+
+  function syncOutsideSegments(segments) {
     for (let i = 0; i < segments.length; i++) {
       const seg = segments[i];
-      let item = store[i];
+      let item = outsideStore[i];
       if (!item) {
-        item = store[i] = { poly: L.polyline([], style).addTo(routeGroup), count: 0 };
+        item = outsideStore[i] = { poly: L.polyline([], OUTSIDE_STYLE).addTo(map), count: 0 };
       }
       if (!seg || seg.length === 0) continue;
       if (item.count === 0 || seg.length < item.count) {
@@ -186,15 +272,56 @@ export function initMapView(container, ctx) {
       }
       item.count = seg.length;
     }
-    while (store.length > segments.length) {
-      const item = store.pop();
-      routeGroup.removeLayer(item.poly);
+    while (outsideStore.length > segments.length) {
+      const item = outsideStore.pop();
+      map.removeLayer(item.poly);
     }
   }
 
+  function removeInsideState(state) {
+    for (const poly of state.layers) map.removeLayer(poly);
+  }
+
+  /**
+   * Внутренние сегменты рисуются как в трекерах: широкое тёплое свечение +
+   * цветная линия, разбитая на участки по скорости (жёлтый → оранжевый → красный).
+   */
+  function syncInsideSegments(segments) {
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      let state = insideSegState[i];
+      if (!state) state = insideSegState[i] = { count: -1, layers: [] };
+      if (state.count === seg.length) continue;
+
+      removeInsideState(state);
+      state.layers = [];
+
+      const runs = buildRouteRuns(seg);
+      // Сначала все линии свечения, затем все цветные линии — свечение не перекрывает ядро.
+      for (const run of runs) {
+        state.layers.push(L.polyline(run.pts, ROUTE_GLOW_STYLE).addTo(map));
+      }
+      for (const run of runs) {
+        state.layers.push(
+          L.polyline(run.pts, { ...ROUTE_CORE_STYLE, color: ROUTE_CLASS_COLORS[run.cls] }).addTo(map),
+        );
+      }
+      state.count = seg.length;
+    }
+    while (insideSegState.length > segments.length) {
+      removeInsideState(insideSegState.pop());
+    }
+  }
+
+  function updateRouteLegend() {
+    const hasInside = tracker.routeSegments.some((seg) => Array.isArray(seg) && seg.length >= 2);
+    refs.routeLegend.hidden = !hasInside;
+  }
+
   function syncRoute() {
-    syncSegments(tracker.routeSegments, insideStore, INSIDE_STYLE);
-    syncSegments(tracker.outsideSegments, outsideStore, OUTSIDE_STYLE);
+    syncInsideSegments(tracker.routeSegments);
+    syncOutsideSegments(tracker.outsideSegments);
+    updateRouteLegend();
   }
 
   // ------------------------------------------------------------------ маркер позиции
@@ -205,9 +332,9 @@ export function initMapView(container, ctx) {
     iconSize: [24, 24],
     iconAnchor: [12, 12],
   });
-  const posMarker = L.marker(CENTER, { icon: posIcon, zIndexOffset: 1000, interactive: false, keyboard: false });
+  const posMarker = L.marker(initialCenter, { icon: posIcon, zIndexOffset: 1000, interactive: false, keyboard: false });
   let posMarkerAdded = false;
-  const accuracyCircle = L.circle(CENTER, {
+  const accuracyCircle = L.circle(initialCenter, {
     radius: 0,
     color: '#38bdf8',
     weight: 1,
@@ -257,7 +384,8 @@ export function initMapView(container, ctx) {
     map.invalidateSize();
     const p = tracker.lastPoint;
     if (p) map.setView([p.lat, p.lng], Math.max(map.getZoom(), 18), { animate: true });
-    else map.setView(CENTER, 17, { animate: true });
+    else if (territoryPoints.length >= 3) fitTerritory(true);
+    else map.setView(initialCenter, 17, { animate: true });
   });
 
   function applyLayer() {
@@ -481,16 +609,23 @@ export function initMapView(container, ctx) {
 
   updateHud();
   syncRoute();
+  fitTerritory(false);
 
   return {
     setTerritory,
-    invalidate: () => map.invalidateSize(),
+    invalidate: () => {
+      map.invalidateSize();
+      if (pendingFit) {
+        pendingFit = false;
+        if (!tracker.started) fitTerritory(false);
+      }
+    },
     getMap: () => map,
   };
 }
 
-/** Геометрия для мини-карты в истории/админке: рисует территорию и маршрут, вписывает в контейнер. */
-export function initStaticMap(el, { territory = [], route = [], center = CENTER, zoom = 17, interactive = false, showTerritory = true } = {}) {
+/** Мини-карта для истории: территория и маршрут в том же стиле (свечение + цвет по скорости). */
+export function initStaticMap(el, { territory = [], route = [], center = null, zoom = 17, interactive = false, showTerritory = true } = {}) {
   const L = window.L;
   const map = L.map(el, {
     zoomControl: false,
@@ -503,7 +638,12 @@ export function initStaticMap(el, { territory = [], route = [], center = CENTER,
     keyboard: false,
     tap: interactive,
   });
-  map.setView(center, zoom);
+  let initialCenter = center;
+  if (!initialCenter && territory.length >= 3) {
+    const mean = polygonMean(territory);
+    initialCenter = [mean.lat, mean.lng];
+  }
+  map.setView(initialCenter || DEFAULT_CENTER, zoom);
 
   L.tileLayer(TILE_SATELLITE, { maxZoom: 20, maxNativeZoom: 19 }).addTo(map);
   const labelsPane = map.createPane('labels');
@@ -511,6 +651,13 @@ export function initStaticMap(el, { territory = [], route = [], center = CENTER,
   labelsPane.style.pointerEvents = 'none';
   labelsPane.style.opacity = '0.9';
   L.tileLayer(TILE_LABELS, { pane: 'labels', maxZoom: 20, maxNativeZoom: 19 }).addTo(map);
+
+  const glowPane = map.createPane('routeGlow');
+  glowPane.style.zIndex = '410';
+  glowPane.style.pointerEvents = 'none';
+  const corePane = map.createPane('routeCore');
+  corePane.style.zIndex = '420';
+  corePane.style.pointerEvents = 'none';
 
   if (showTerritory && territory.length >= 3) {
     L.polygon(territory.map((p) => [p.lat, p.lng]), {
@@ -527,13 +674,36 @@ export function initStaticMap(el, { territory = [], route = [], center = CENTER,
   const boundsPoints = [];
   for (const seg of route || []) {
     if (!Array.isArray(seg) || seg.length === 0) continue;
-    const pts = seg.map((p) => [p[0], p[1]]);
-    boundsPoints.push(...pts);
-    L.polyline(pts, { color: '#22c55e', weight: 4, opacity: 0.95, lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(map);
+    for (const p of seg) boundsPoints.push([p[0], p[1]]);
+    const runs = buildRouteRuns(seg);
+    for (const run of runs) {
+      L.polyline(run.pts, {
+        pane: 'routeGlow',
+        color: ROUTE_GLOW_COLOR,
+        weight: 14,
+        opacity: 0.32,
+        lineJoin: 'round',
+        lineCap: 'round',
+        interactive: false,
+        className: 'route-line route-line--inside route-line--glow',
+      }).addTo(map);
+    }
+    for (const run of runs) {
+      L.polyline(run.pts, {
+        pane: 'routeCore',
+        color: ROUTE_CLASS_COLORS[run.cls],
+        weight: 5.5,
+        opacity: 0.96,
+        lineJoin: 'round',
+        lineCap: 'round',
+        interactive: false,
+        className: 'route-line route-line--inside route-line--core',
+      }).addTo(map);
+    }
   }
   if (boundsPoints.length >= 2) {
     try {
-      map.fitBounds(L.latLngBounds(boundsPoints), { padding: [22, 22], maxZoom: 19 });
+      map.fitBounds(L.latLngBounds(boundsPoints), { padding: [26, 26], maxZoom: 19 });
     } catch { /* ignore */ }
   }
   setTimeout(() => map.invalidateSize(), 60);
